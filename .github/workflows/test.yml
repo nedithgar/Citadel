@@ -24,7 +24,7 @@ jobs:
         runs-on: ubuntu-latest
         strategy:
             matrix:
-                image: ["swift:6.1", "swiftlang/swift:nightly-6.2-jammy"]
+                image: ["swift:6.2.4", "swift:6.4.2"]
         container:
             image: ${{ matrix.image }}
         steps:
