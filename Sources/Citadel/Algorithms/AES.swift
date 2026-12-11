@@ -16,6 +16,7 @@ public final class AES128CTR: NIOSSHTransportProtection {
     ]
     public static let cipherBlockSize = 16
     public static let cipherName = "aes128-ctr"
+    public var lengthEncrypted: Bool { true }
     public var macBytes: Int {
         keySizes.macKeySize
     }

@@ -24,8 +24,8 @@
         "repositoryURL": "https://github.com/nedithgar/Joannis-swift-nio-ssh.git",
         "state": {
           "branch": null,
-          "revision": "3c2f35cafd0209cc442d91da58200a98dda64149",
-          "version": "0.4.1"
+          "revision": "de6695ceb9ac682436db282b3fa49bd8b15f995c",
+          "version": "0.5.0"
         }
       },
       {
