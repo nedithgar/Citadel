@@ -2,6 +2,7 @@ import NIO
 import Crypto
 import Logging
 import NIOSSH
+import NIOConcurrencyHelpers
 
 extension SSHAlgorithms.Modification<NIOSSHTransportProtection.Type> {
     func apply(to configuration: inout [any NIOSSHTransportProtection.Type]) {
@@ -193,16 +194,29 @@ public struct SSHAlgorithms: Sendable {
     }()
 }
 
-/// Represents an SSH connection.
-public final class SSHClient {
-    private(set) var session: SSHClientSession
-    private var userInitiatedClose = false
-    let authenticationMethod: () -> SSHAuthenticationMethod
-    let hostKeyValidator: SSHHostKeyValidator
-    internal var connectionSettings = SSHConnectionPoolSettings()
-    private let algorithms: SSHAlgorithms
-    private let protocolOptions: Set<SSHProtocolOption>
-    private var onDisconnect: (@Sendable () -> ())?
+/// Represents an SSH connection that can be shared between tasks.
+///
+/// Lifecycle changes are synchronized. Each operation uses one session snapshot,
+/// and SSH handlers are accessed only on that session's NIO event loop.
+public final class SSHClient: Sendable {
+    private struct State: Sendable {
+        var session: SSHClientSession
+        var reconnect: _SSHReconnectMode
+        var userInitiatedClose = false
+        var generation: UInt64 = 0
+        var handledClose = false
+        var onDisconnect: (@Sendable () -> Void)?
+        var reconnectTask: Task<Void, Never>?
+    }
+
+    typealias SessionConnector = @Sendable (SSHClientSettings) async throws -> SSHClientSession
+
+    private let state: NIOLockedValueBox<State>
+    private let settings: SSHClientSettings
+    private let connectSession: SessionConnector
+
+    var session: SSHClientSession { state.withLockedValue { $0.session } }
+
     public let logger = Logger(label: "nl.orlandos.citadel.client")
     public var isConnected: Bool {
         session.channel.isActive
@@ -215,22 +229,18 @@ public final class SSHClient {
     
     init(
         session: SSHClientSession,
-        authenticationMethod: @escaping @autoclosure () -> SSHAuthenticationMethod,
-        hostKeyValidator: SSHHostKeyValidator,
-        algorithms: SSHAlgorithms = SSHAlgorithms(),
-        protocolOptions: Set<SSHProtocolOption>
+        settings: SSHClientSettings,
+        reconnect: _SSHReconnectMode = .never,
+        connectSession: @escaping SessionConnector = { try await SSHClientSession.connect(settings: $0) }
     ) {
-        self.session = session
-        self.authenticationMethod = authenticationMethod
-        self.hostKeyValidator = hostKeyValidator
-        self.algorithms = algorithms
-        self.protocolOptions = protocolOptions
-        
-        onNewSession(session)
+        self.state = NIOLockedValueBox(State(session: session, reconnect: reconnect))
+        self.settings = settings
+        self.connectSession = connectSession
+        observe(session, generation: 0)
     }
     
     public func onDisconnect(perform onDisconnect: @escaping @Sendable () -> ()) {
-        self.onDisconnect = onDisconnect
+        state.withLockedValue { $0.onDisconnect = onDisconnect }
     }
 
     /// Connects to an SSH server.
@@ -241,42 +251,23 @@ public final class SSHClient {
     ) async throws -> SSHClient {
         let session = try await SSHClientSession.connect(settings: settings)
         
-        return SSHClient(
-            session: session,
-            authenticationMethod: settings.authenticationMethod(),
-            hostKeyValidator: settings.hostKeyValidator,
-            algorithms: settings.algorithms,
-            protocolOptions: settings.protocolOptions
-        )
+        return SSHClient(session: session, settings: settings)
     }
 
-    /// Connects to an SSH server.
-    /// - settings: The settings to use for the connection.
+    /// Authenticates an existing channel using its own event loop.
+    ///
+    /// The connection attempt owns the channel and closes it if authentication
+    /// fails or the calling task is cancelled.
+    /// - Parameters:
+    ///   - channel: The channel to use for the connection.
+    ///   - settings: The settings to use for the connection.
     /// - Returns: An SSH client.
     public static func connect(
         on channel: Channel,
         settings: SSHClientSettings
     ) async throws -> SSHClient {
-        let inboundChannelHandler = SSHClientInboundChannelHandler()
-        try await SSHClientSession.addHandlers(
-            on: channel,
-            inboundChannelHandler: inboundChannelHandler,
-            settings: settings
-        ).get()
-        
-        let sshHandler = try await channel.pipeline.handler(type: NIOSSHHandler.self).get()
-        let handshakeHandler = try await channel.pipeline.handler(type: ClientHandshakeHandler.self).get()
-        let session = try await handshakeHandler.authenticated.map {
-            SSHClientSession(channel: channel, inboundChannelHandler: inboundChannelHandler, sshHandler: sshHandler)
-        }.get()
-
-        return SSHClient(
-            session: session,
-            authenticationMethod: settings.authenticationMethod(),
-            hostKeyValidator: settings.hostKeyValidator,
-            algorithms: settings.algorithms,
-            protocolOptions: settings.protocolOptions
-        )
+        let session = try await SSHClientSession.connect(on: channel, settings: settings)
+        return SSHClient(session: session, settings: settings)
     }
 
     public func jump(to settings: SSHClientSettings) async throws -> SSHClient {
@@ -289,26 +280,10 @@ public final class SSHClient {
                 originatorAddress: originatorAddress
             )
         ) { channel in
-            SSHClientSession.addHandlers(
-                on: channel,
-                inboundChannelHandler: inboundChannelHandler,
-                settings: settings
-            )
+            SSHClientSession.addHandlers(on: channel, inboundChannelHandler: inboundChannelHandler, settings: settings)
         }
-        
-        let sshHandler = try await channel.pipeline.handler(type: NIOSSHHandler.self).get()
-        let handshakeHandler = try await channel.pipeline.handler(type: ClientHandshakeHandler.self).get()
-        let session = try await handshakeHandler.authenticated.map {
-            SSHClientSession(channel: channel, inboundChannelHandler: inboundChannelHandler, sshHandler: sshHandler)
-        }.get()
-
-        return SSHClient(
-            session: session,
-            authenticationMethod: settings.authenticationMethod(),
-            hostKeyValidator: settings.hostKeyValidator,
-            algorithms: settings.algorithms,
-            protocolOptions: settings.protocolOptions
-        )
+        let session = try await SSHClientSession.authenticate(on: channel, inboundChannelHandler: inboundChannelHandler)
+        return SSHClient(session: session, settings: settings)
     }
     
     /// Connects to an SSH server.
@@ -321,30 +296,16 @@ public final class SSHClient {
     /// - Returns: An SSH client.
     public static func connect(
         on channel: Channel,
-        authenticationMethod: @escaping @autoclosure () -> SSHAuthenticationMethod,
+        authenticationMethod: @escaping @Sendable @autoclosure () throws -> SSHAuthenticationMethod,
         hostKeyValidator: SSHHostKeyValidator,
         algorithms: SSHAlgorithms = SSHAlgorithms(),
         protocolOptions: Set<SSHProtocolOption> = []
     ) async throws -> SSHClient {
-        let inboundChannelHandler = SSHClientInboundChannelHandler()
-        try await SSHClientSession.addHandlers(
-            on: channel,
-            authenticationMethod: authenticationMethod(),
-            inboundChannelHandler: inboundChannelHandler,
-            hostKeyValidator: hostKeyValidator,
-            protocolOptions: protocolOptions
-        ).get()
-        
-        let sshHandler = try await channel.pipeline.handler(type: NIOSSHHandler.self).get()
-        let session = SSHClientSession(channel: channel, inboundChannelHandler: inboundChannelHandler, sshHandler: sshHandler)
-        
-        return SSHClient(
-            session: session,
-            authenticationMethod: authenticationMethod(),
-            hostKeyValidator: hostKeyValidator,
-            algorithms: algorithms,
-            protocolOptions: protocolOptions
-        )
+        var settings = SSHClientSettings(host: "127.0.0.1", authenticationMethod: authenticationMethod,
+                                         hostKeyValidator: hostKeyValidator)
+        settings.algorithms = algorithms
+        settings.protocolOptions = protocolOptions
+        return try await connect(on: channel, settings: settings)
     }
     
     /// Connects to an SSH server.
@@ -363,95 +324,129 @@ public final class SSHClient {
     public static func connect(
         host: String,
         port: Int = 22,
-        authenticationMethod: SSHAuthenticationMethod,
+        authenticationMethod: @escaping @Sendable @autoclosure () throws -> SSHAuthenticationMethod,
         hostKeyValidator: SSHHostKeyValidator,
         reconnect: SSHReconnectMode,
         algorithms: SSHAlgorithms = SSHAlgorithms(),
         protocolOptions: Set<SSHProtocolOption> = [],
         group: MultiThreadedEventLoopGroup = .singleton,
-        channelHandlers: [ChannelHandler] = [],
+        channelHandlers: [ChannelHandler & Sendable] = [],
         connectTimeout:TimeAmount = .seconds(30)
     ) async throws -> SSHClient {
-        let session = try await SSHClientSession.connect(
-            host: host,
-            port: port,
-            authenticationMethod: authenticationMethod,
-            hostKeyValidator: hostKeyValidator,
-            algorithms: algorithms,
-            protocolOptions: protocolOptions,
-            group: group,
-            channelHandlers: channelHandlers,
-            connectTimeout: connectTimeout
-        )
-        
-        let client = SSHClient(
-            session: session,
-            authenticationMethod: authenticationMethod,
-            hostKeyValidator: hostKeyValidator,
-            algorithms: algorithms,
-            protocolOptions: protocolOptions
-        )
-        
+        var settings = SSHClientSettings(host: host, port: port, authenticationMethod: authenticationMethod,
+                                         hostKeyValidator: hostKeyValidator)
+        settings.algorithms = algorithms
+        settings.protocolOptions = protocolOptions
+        settings.group = group
+        settings.channelHandlers = channelHandlers
+        settings.connectTimeout = connectTimeout
+        let mode: _SSHReconnectMode
         switch reconnect.mode {
         case .always:
-            client.connectionSettings.reconnect = .always(to: host, port: port)
+            mode = .always(to: host, port: port)
         case .once:
-            client.connectionSettings.reconnect = .once(to: host, port: port)
+            mode = .once(to: host, port: port)
         case .never:
-            client.connectionSettings.reconnect = .never
+            mode = .never
         }
-        
-        return client
+        let session = try await SSHClientSession.connect(settings: settings)
+        return SSHClient(session: session, settings: settings, reconnect: mode)
     }
-    
-    private func onNewSession(_ session: SSHClientSession) {
+
+    private func observe(_ session: SSHClientSession, generation: UInt64) {
         session.channel.closeFuture.whenComplete { [weak self] _ in
-            self?.onClose()
+            self?.onClose(generation: generation)
         }
     }
-    
-    private func onClose() {
-        Task {
-            self.onDisconnect?()
-            
-            switch connectionSettings.reconnect.mode {
-            case .never:
-                return
-            case .once(let host, let port):
-                _ = try? await self.recreateSession(host: host, port: port)
-            case .always(let host, let port):
-                func tryAgain() async throws {
-                    do {
-                        try await self.recreateSession(host: host, port: port)
-                    } catch {
-                        return try await tryAgain()
+
+    private func onClose(generation: UInt64) {
+        let action = state.withLockedValue { state -> State? in
+            guard state.generation == generation, !state.handledClose else { return nil }
+            state.handledClose = true
+            return state
+        }
+        guard let action else { return }
+
+        let state = self.state
+        var settings = self.settings
+        settings.group = action.session.channel.eventLoop
+        let connectSession = self.connectSession
+        let install: @Sendable (SSHClientSession) -> Bool = { [weak self] session in
+            self?.install(session, replacing: generation) ?? false
+        }
+        let reconnectSettings = settings
+        // The channel-close callback outlives any calling task. The client owns
+        // this background task and cancels it on close or deinitialization.
+        let task = Task {
+            action.onDisconnect?()
+            defer {
+                state.withLockedValue { if $0.generation == generation { $0.reconnectTask = nil } }
+            }
+            let host: String
+            let port: Int
+            let retry: Bool
+            switch action.reconnect.mode {
+            case .never: return
+            case .once(let reconnectHost, let reconnectPort):
+                (host, port, retry) = (reconnectHost, reconnectPort, false)
+            case .always(let reconnectHost, let reconnectPort):
+                (host, port, retry) = (reconnectHost, reconnectPort, true)
+            }
+            var attemptSettings = reconnectSettings
+            attemptSettings.host = host
+            attemptSettings.port = port
+            while !Task.isCancelled && state.withLockedValue({ !$0.userInitiatedClose && $0.generation == generation }) {
+                do {
+                    let session = try await connectSession(attemptSettings)
+                    if Task.isCancelled || !install(session) {
+                        session.channel.close(promise: nil)
                     }
+                    return
+                } catch {
+                    guard retry, !Task.isCancelled else { return }
+                    await Task.yield()
                 }
-                
-                _ = try? await tryAgain()
             }
         }
-    }
-    
-    private func recreateSession(host: String, port: Int) async throws {
-        if userInitiatedClose {
-            return
+        let cancel = state.withLockedValue { state in
+            guard !state.userInitiatedClose, state.generation == generation else { return true }
+            state.reconnectTask = task
+            return false
         }
-        
-        self.session = try await SSHClientSession.connect(
-            host: host,
-            port: port,
-            authenticationMethod: self.authenticationMethod(),
-            hostKeyValidator: self.hostKeyValidator,
-            protocolOptions: protocolOptions,
-            group: session.channel.eventLoop
-        )
-        
-        onNewSession(session)
+        if cancel { task.cancel() }
     }
-    
+
+    private func install(_ session: SSHClientSession, replacing generation: UInt64) -> Bool {
+        let nextGeneration = state.withLockedValue { state -> UInt64? in
+            guard !state.userInitiatedClose, state.generation == generation else { return nil }
+            state.session = session
+            state.generation += 1
+            state.handledClose = false
+            state.reconnectTask = nil
+            return state.generation
+        }
+        guard let nextGeneration else { return false }
+        observe(session, generation: nextGeneration)
+        return true
+    }
+
     public func close() async throws {
-        self.userInitiatedClose = true
-        try await self.session.channel.close()
+        let shutdown = beginClose()
+        shutdown.task?.cancel()
+        shutdown.channel.close(promise: nil)
+        try await shutdown.channel.closeFuture.get()
+    }
+
+    private func beginClose() -> (channel: Channel, task: Task<Void, Never>?) {
+        state.withLockedValue { state in
+            state.userInitiatedClose = true
+            let task = state.reconnectTask
+            state.reconnectTask = nil
+            return (state.session.channel, task)
+        }
+    }
+
+    deinit {
+        beginClose().task?.cancel()
     }
 }

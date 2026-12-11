@@ -17,6 +17,14 @@ let settings = SSHClientSettings(
 let client = try await SSHClient.connect(to: settings)
 ```
 
+### Concurrency and lifecycle
+
+`SSHClient` is `Sendable` and can be shared between tasks. Its lifecycle state is synchronized, while SSH handlers stay confined to their connection's NIO event loop. Each operation uses one session snapshot, including when a connection is being replaced by a reconnect.
+
+The authentication closure is a `@Sendable` factory that may throw. It runs once per connection attempt on the channel's event loop and must create a fresh `SSHAuthenticationMethod`, including a fresh stateful custom delegate. Load, parse, and unlock key material before constructing the factory; capture immutable prepared material in it. The `connect(host:authenticationMethod:...)` convenience API accepts a Sendable autoclosure with the same requirements.
+
+Call `close()` explicitly when finished. Concurrent close calls are idempotent, cancel pending reconnect work, and prevent a late connection from replacing the closed session. Dropping the client cancels its background reconnect task. Disconnect callbacks run outside the lifecycle lock. Custom host-key validators passed to `SSHHostKeyValidator.custom` must conform to `Sendable` and synchronize any mutable state they own.
+
 ### Authentication Methods
 
 Citadel supports multiple authentication methods:
@@ -58,18 +66,18 @@ let privateKey = try Curve25519.Signing.PrivateKey(
 let certificate = try NIOSSHCertificateLoader.loadFromOpenSSHFile(
     at: "/path/to/id_ed25519-cert.pub"
 )
-let authenticationMethod = try SSHAuthenticationMethod.ed25519Certificate(
-    username: "user",
-    privateKey: privateKey,
-    certificate: certificate
-)
-
-let client = try await SSHClient.connect(
+let settings = SSHClientSettings(
     host: "example.com",
-    authenticationMethod: authenticationMethod,
-    hostKeyValidator: .acceptAnything(),
-    reconnect: .never
+    authenticationMethod: {
+        try SSHAuthenticationMethod.ed25519Certificate(
+            username: "user",
+            privateKey: privateKey,
+            certificate: certificate
+        )
+    },
+    hostKeyValidator: .acceptAnything()
 )
+let client = try await SSHClient.connect(to: settings)
 ```
 
 Supported certificate types:
@@ -163,7 +171,7 @@ Citadel supports jumping to another Host. First, connect to the jump host:
 ```swift
 let jumpHostSettings = SSHClientSettings(
     host: "jump.example.com",
-    authenticationMethod: .passwordBased(username: "joannis", password: "s3cr3t"),
+    authenticationMethod: { .passwordBased(username: "joannis", password: "s3cr3t") },
     hostKeyValidator: .acceptAnything()
 )
 let jumpHostClient = try await SSHClient.connect(to: jumpHostSettings)
@@ -174,7 +182,7 @@ Then, jump to the target host:
 ```swift
 let targetHostSettings = SSHClientSettings(
     host: "target.example.com",
-    authenticationMethod: .passwordBased(username: "joannis", password: "s3cr3t"),
+    authenticationMethod: { .passwordBased(username: "joannis", password: "s3cr3t") },
     hostKeyValidator: .acceptAnything()
 )
 let targetHostClient = try await jumpHostClient.jump(to: targetHostSettings)

@@ -305,6 +305,8 @@ extension SSHClient {
             }
         }
 
+        let session = self.session
+        let eventLoop = session.channel.eventLoop
         let channel = try await eventLoop.flatSubmit { [eventLoop, sshHandler = session.sshHandler] in
             let createChannel = eventLoop.makePromise(of: Channel.self)
             sshHandler.value.createChannel(createChannel) { channel, _ in

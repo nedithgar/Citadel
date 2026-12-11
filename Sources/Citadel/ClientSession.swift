@@ -1,5 +1,5 @@
 import NIO
-@preconcurrency import NIOSSH
+import NIOSSH
 import Logging
 import NIOConcurrencyHelpers
 
@@ -47,17 +47,12 @@ final class SSHClientInboundChannelHandler: Sendable {
         case .directTCPIP:
             return channel.eventLoop.makeFailedFuture(CitadelError.unsupported)
         case .forwardedTCPIP(let forwardedTCPIP):
-            return forwardedTCPIPHosts.withLockedValue { hosts in
-                let bound = SSHRemotePortForward(
-                    host: forwardedTCPIP.listeningHost,
-                    boundPort: forwardedTCPIP.listeningPort
-                )
-                guard let host = hosts[bound] else {
-                    return channel.eventLoop.makeFailedFuture(CitadelError.channelCreationFailed)
-                }
-
-                return host(channel, forwardedTCPIP)
+            let bound = SSHRemotePortForward(host: forwardedTCPIP.listeningHost, boundPort: forwardedTCPIP.listeningPort)
+            let handler = forwardedTCPIPHosts.withLockedValue { $0[bound] }
+            guard let handler else {
+                return channel.eventLoop.makeFailedFuture(CitadelError.channelCreationFailed)
             }
+            return handler(channel, forwardedTCPIP)
         }
     }
 }
@@ -91,6 +86,11 @@ final class ClientHandshakeHandler: ChannelInboundHandler, Sendable {
     func errorCaught(context: ChannelHandlerContext, error: any Error) {
         self.promise.fail(error)
     }
+
+    func channelInactive(context: ChannelHandlerContext) {
+        promise.fail(ChannelError.eof)
+        context.fireChannelInactive()
+    }
     
     deinit {
         struct Disconnected: Error {}
@@ -101,7 +101,8 @@ final class ClientHandshakeHandler: ChannelInboundHandler, Sendable {
 public struct SSHClientSettings: Sendable {
     public var host: String
     public var port: Int
-    public var authenticationMethod: @Sendable () -> SSHAuthenticationMethod
+    /// Creates fresh, connection-local authentication state on the channel's event loop.
+    public var authenticationMethod: @Sendable () throws -> SSHAuthenticationMethod
     public var hostKeyValidator: SSHHostKeyValidator
     public var algorithms: SSHAlgorithms = SSHAlgorithms()
     public var protocolOptions: Set<SSHProtocolOption> = []
@@ -112,7 +113,7 @@ public struct SSHClientSettings: Sendable {
     public init(
         host: String,
         port: Int = 22,
-        authenticationMethod: @Sendable @escaping () -> SSHAuthenticationMethod,
+        authenticationMethod: @Sendable @escaping () throws -> SSHAuthenticationMethod,
         hostKeyValidator: SSHHostKeyValidator
     ) {
         self.host = host
@@ -141,21 +142,20 @@ final class SSHClientSession: Sendable {
     /// - group: The event loop group to use, will use a new group with one thread if not specified.
     static func addHandlers(
         on channel: Channel,
-        authenticationMethod: @escaping @Sendable @autoclosure () -> SSHAuthenticationMethod,
+        authenticationMethod: @escaping @Sendable @autoclosure () throws -> SSHAuthenticationMethod,
         inboundChannelHandler: SSHClientInboundChannelHandler,
         hostKeyValidator: SSHHostKeyValidator,
         algorithms: SSHAlgorithms = SSHAlgorithms(),
         protocolOptions: Set<SSHProtocolOption> = []
     ) -> EventLoopFuture<Void> {
-        addHandlers(
+        var settings = SSHClientSettings(host: "127.0.0.1", authenticationMethod: authenticationMethod,
+                                         hostKeyValidator: hostKeyValidator)
+        settings.algorithms = algorithms
+        settings.protocolOptions = protocolOptions
+        return addHandlers(
             on: channel,
-            inboundChannelHandler: SSHClientInboundChannelHandler(),
-            settings: SSHClientSettings(
-                host: "127.0.0.1",
-                port: 22,
-                authenticationMethod: authenticationMethod,
-                hostKeyValidator: hostKeyValidator
-            )
+            inboundChannelHandler: inboundChannelHandler,
+            settings: settings
         )
     }
 
@@ -167,22 +167,24 @@ final class SSHClientSession: Sendable {
         inboundChannelHandler: SSHClientInboundChannelHandler,
         settings: SSHClientSettings
     ) -> EventLoopFuture<Void> {
+        guard channel.eventLoop.inEventLoop else {
+            return channel.eventLoop.flatSubmit {
+                addHandlers(on: channel, inboundChannelHandler: inboundChannelHandler, settings: settings)
+            }
+        }
         let handshakeHandler = ClientHandshakeHandler(
             eventLoop: channel.eventLoop,
             loginTimeout: .seconds(10)
         )
-        var clientConfiguration = SSHClientConfiguration(
-            userAuthDelegate: settings.authenticationMethod(),
-            serverAuthDelegate: settings.hostKeyValidator
-        )
-        
-        settings.algorithms.apply(to: &clientConfiguration)
-        
-        for option in settings.protocolOptions {
-            option.apply(to: &clientConfiguration)
-        }
-        
         do {
+            var clientConfiguration = SSHClientConfiguration(
+                userAuthDelegate: try settings.authenticationMethod(),
+                serverAuthDelegate: settings.hostKeyValidator
+            )
+            settings.algorithms.apply(to: &clientConfiguration)
+            for option in settings.protocolOptions {
+                option.apply(to: &clientConfiguration)
+            }
             try channel.pipeline.syncOperations.addHandlers(
                 NIOSSHHandler(
                     role: .client(clientConfiguration),
@@ -206,18 +208,12 @@ final class SSHClientSession: Sendable {
     ) async throws -> SSHClientSession {
         let eventLoop = settings.group.any()
         let inboundChannelHandler = SSHClientInboundChannelHandler()
-        var clientConfiguration = SSHClientConfiguration(
-            userAuthDelegate: settings.authenticationMethod(),
-            serverAuthDelegate: settings.hostKeyValidator
-        )
-        
-        settings.algorithms.apply(to: &clientConfiguration)
-        
-        for option in settings.protocolOptions {
-            option.apply(to: &clientConfiguration)
-        }
-        
+        let pending = PendingSSHClientConnection()
         let bootstrap = ClientBootstrap(group: eventLoop).channelInitializer { channel in
+            guard pending.register(channel) else {
+                channel.close(promise: nil)
+                return channel.eventLoop.makeFailedFuture(CancellationError())
+            }
             return Self.addHandlers(on: channel, inboundChannelHandler: inboundChannelHandler, settings: settings)
         }
         .connectTimeout(settings.connectTimeout)
@@ -225,15 +221,73 @@ final class SSHClientSession: Sendable {
         .channelOption(ChannelOptions.socket(SocketOptionLevel(SOL_SOCKET), SO_REUSEADDR), value: 1)
         .channelOption(ChannelOptions.socket(SocketOptionLevel(IPPROTO_TCP), TCP_NODELAY), value: 1)
         
-        return try await bootstrap.connect(host: settings.host, port: settings.port).flatMap { channel in
-            channel.pipeline.handler(type: ClientHandshakeHandler.self).flatMap { handshakeHandler in
-                handshakeHandler.authenticated
-            }.flatMap {
-                channel.pipeline.handler(type: NIOSSHHandler.self)
-            }.map { sshHandler in
+        return try await withTaskCancellationHandler {
+            do {
+                try Task.checkCancellation()
+                let session = try await bootstrap.connect(host: settings.host, port: settings.port).flatMap { channel in
+                    authenticatedSession(on: channel, inboundChannelHandler: inboundChannelHandler)
+                }.get()
+                guard pending.finish() else { throw CancellationError() }
+                return session
+            } catch {
+                pending.cancel()
+                if Task.isCancelled { throw CancellationError() }
+                throw error
+            }
+        } onCancel: {
+            pending.cancel()
+        }
+    }
+
+    static func connect(on channel: Channel, settings: SSHClientSettings) async throws -> SSHClientSession {
+        let inboundChannelHandler = SSHClientInboundChannelHandler()
+        return try await withPendingChannel(channel) {
+            addHandlers(on: channel, inboundChannelHandler: inboundChannelHandler, settings: settings)
+                .flatMap { authenticatedSession(on: channel, inboundChannelHandler: inboundChannelHandler) }
+        }
+    }
+
+    /// The jump channel installs handlers in its initializer, before it can receive data.
+    static func authenticate(
+        on channel: Channel,
+        inboundChannelHandler: SSHClientInboundChannelHandler
+    ) async throws -> SSHClientSession {
+        try await withPendingChannel(channel) {
+            authenticatedSession(on: channel, inboundChannelHandler: inboundChannelHandler)
+        }
+    }
+
+    private static func withPendingChannel(
+        _ channel: Channel,
+        operation: @Sendable () -> EventLoopFuture<SSHClientSession>
+    ) async throws -> SSHClientSession {
+        let pending = PendingSSHClientConnection()
+        _ = pending.register(channel)
+        return try await withTaskCancellationHandler {
+            do {
+                try Task.checkCancellation()
+                let session = try await operation().get()
+                guard pending.finish() else { throw CancellationError() }
+                return session
+            } catch {
+                pending.cancel()
+                if Task.isCancelled { throw CancellationError() }
+                throw error
+            }
+        } onCancel: {
+            pending.cancel()
+        }
+    }
+
+    private static func authenticatedSession(
+        on channel: Channel,
+        inboundChannelHandler: SSHClientInboundChannelHandler
+    ) -> EventLoopFuture<SSHClientSession> {
+        channel.pipeline.handler(type: ClientHandshakeHandler.self).flatMap { $0.authenticated }.flatMap {
+            channel.pipeline.handler(type: NIOSSHHandler.self).map { sshHandler in
                 SSHClientSession(channel: channel, inboundChannelHandler: inboundChannelHandler, sshHandler: sshHandler)
             }
-        }.get()
+        }
     }
     
     /// Creates a new SSH session on a new channel. This will connect to the given host and port.
@@ -250,12 +304,12 @@ final class SSHClientSession: Sendable {
     static func connect(
         host: String,
         port: Int = 22,
-        authenticationMethod: @Sendable @escaping @autoclosure () -> SSHAuthenticationMethod,
+        authenticationMethod: @Sendable @escaping @autoclosure () throws -> SSHAuthenticationMethod,
         hostKeyValidator: SSHHostKeyValidator,
         algorithms: SSHAlgorithms = SSHAlgorithms(),
         protocolOptions: Set<SSHProtocolOption> = [],
         group: EventLoopGroup = MultiThreadedEventLoopGroup.singleton,
-        channelHandlers: [ChannelHandler] = [],
+        channelHandlers: [ChannelHandler & Sendable] = [],
         connectTimeout: TimeAmount = .seconds(30)
     ) async throws -> SSHClientSession {
         var settings = SSHClientSettings(
@@ -277,14 +331,56 @@ final class SSHClientSession: Sendable {
     }
 }
 
+/// Owns every candidate channel until authentication hands the session to its caller.
+/// A multi-address bootstrap may register several channels before an earlier one
+/// wins. Cancellation closes all candidates, but never an already delivered session.
+final class PendingSSHClientConnection: Sendable {
+    private struct State: Sendable {
+        var channels: [Channel] = []
+        var cancelled = false
+        var completed = false
+    }
+    private let state = NIOLockedValueBox(State())
+
+    func register(_ channel: Channel) -> Bool {
+        state.withLockedValue { state in
+            guard !state.cancelled, !state.completed else { return false }
+            state.channels.append(channel)
+            return true
+        }
+    }
+
+    func finish() -> Bool {
+        state.withLockedValue { state in
+            guard !state.cancelled else { return false }
+            state.completed = true
+            state.channels.removeAll()
+            return true
+        }
+    }
+
+    func cancel() {
+        let channels = state.withLockedValue { state -> [Channel] in
+            guard !state.completed else { return [] }
+            state.cancelled = true
+            let channels = state.channels
+            state.channels.removeAll()
+            return channels
+        }
+        for channel in channels {
+            channel.close(promise: nil)
+        }
+    }
+}
+
 public struct InvalidHostKey: Error, Equatable {}
 
 /// A host key validator that can be used to validate an SSH host key. This can be used to validate the host key against a set of trusted keys, or to accept any key.
 public struct SSHHostKeyValidator: NIOSSHClientServerAuthenticationDelegate, Sendable {
-    private enum Method {
+    private enum Method: Sendable {
         case trustedKeys(Set<NIOSSHPublicKey>)
         case acceptAnything
-        case custom(NIOSSHClientServerAuthenticationDelegate)
+        case custom(any NIOSSHClientServerAuthenticationDelegate & Sendable)
     }
     
     private let method: Method
@@ -316,7 +412,7 @@ public struct SSHHostKeyValidator: NIOSSHClientServerAuthenticationDelegate, Sen
     }
     
     /// Creates a new host key validator that will use the given custom validator. This can be used to implement custom host key validation logic.
-    public static func custom(_ validator: NIOSSHClientServerAuthenticationDelegate) -> SSHHostKeyValidator {
+    public static func custom(_ validator: any NIOSSHClientServerAuthenticationDelegate & Sendable) -> SSHHostKeyValidator {
         SSHHostKeyValidator(method: .custom(validator))
     }
 }

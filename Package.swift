@@ -31,6 +31,7 @@ let package = Package(
                 .target(name: "CCitadelBcrypt"),
                 .product(name: "NIOSSH", package: "Joannis-swift-nio-ssh"),
                 .product(name: "NIO", package: "swift-nio"),
+                .product(name: "NIOConcurrencyHelpers", package: "swift-nio"),
                 .product(name: "Crypto", package: "swift-crypto"),
                 .product(name: "_CryptoExtras", package: "swift-crypto"),
                 .product(name: "BigInt", package: "BigInt"),
@@ -43,6 +44,17 @@ let package = Package(
                 "Citadel",
                 .product(name: "ColorizeSwift", package: "ColorizeSwift")
             ]),
+        .testTarget(
+            name: "CitadelConcurrencyTests",
+            dependencies: [
+                "Citadel",
+                .product(name: "NIO", package: "swift-nio"),
+                .product(name: "NIOConcurrencyHelpers", package: "swift-nio"),
+                .product(name: "NIOSSH", package: "Joannis-swift-nio-ssh"),
+                .product(name: "Crypto", package: "swift-crypto"),
+            ],
+            swiftSettings: [.swiftLanguageMode(.v6)]
+        ),
         .testTarget(
             name: "CitadelTests",
             dependencies: [
