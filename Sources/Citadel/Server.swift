@@ -1,6 +1,6 @@
 import NIO
 import Logging
-@preconcurrency import NIOSSH
+import NIOSSH
 import NIOConcurrencyHelpers
 
 final class CloseErrorHandler: ChannelInboundHandler {
@@ -290,6 +290,8 @@ public final class SSHServer {
     }
     
     /// Starts a new SSH Server on the specified host and port.
+    /// The authentication delegate is shared across connections and must be safe
+    /// to call from multiple event loops.
     public static func host(
         host: String,
         port: Int,
@@ -297,7 +299,7 @@ public final class SSHServer {
         algorithms: SSHAlgorithms = SSHAlgorithms(),
         protocolOptions: Set<SSHProtocolOption> = [],
         logger: Logger = Logger(label: "nl.orlandos.citadel.server"),
-        authenticationDelegate: NIOSSHServerUserAuthenticationDelegate,
+        authenticationDelegate: any NIOSSHServerUserAuthenticationDelegate & Sendable,
         group: MultiThreadedEventLoopGroup = .init(numberOfThreads: 1)
     ) async throws -> SSHServer {
         let delegate = CitadelServerDelegate()
@@ -320,25 +322,29 @@ public final class SSHServer {
                     option.apply(to: &server)
                 }
                 
-                return channel.pipeline.addHandlers([
-                    NIOSSHHandler(
-                        role: .server(server),
-                        allocator: channel.allocator,
-                        inboundChildChannelInitializer: { childChannel, channelType in
-                            channel.pipeline.handler(type: NIOSSHHandler.self).flatMap { handler in
-                                delegate.initializeSshChildChannel(childChannel, channelType, username: handler.username)
+                do {
+                    try channel.pipeline.syncOperations.addHandlers([
+                        NIOSSHHandler(
+                            role: .server(server),
+                            allocator: channel.allocator,
+                            inboundChildChannelInitializer: { childChannel, channelType in
+                                channel.pipeline.handler(type: NIOSSHHandler.self).flatMap { handler in
+                                    delegate.initializeSshChildChannel(childChannel, channelType, username: handler.username)
+                                }
                             }
-                        }
-                    ),
-                    CloseErrorHandler(logger: logger)
-                ])
+                        ),
+                        CloseErrorHandler(logger: logger)
+                    ])
+                    return channel.eventLoop.makeSucceededVoidFuture()
+                } catch {
+                    return channel.eventLoop.makeFailedFuture(error)
+                }
             }
             .serverChannelOption(ChannelOptions.socket(SocketOptionLevel(SOL_SOCKET), SO_REUSEADDR), value: 1)
             .serverChannelOption(ChannelOptions.socket(SocketOptionLevel(IPPROTO_TCP), TCP_NODELAY), value: 1)
 
-        return try await bootstrap.bind(host: host, port: port).map { channel in
-            SSHServer(channel: channel, logger: logger, delegate: delegate)
-        }.get()
+        let channel = try await bootstrap.bind(host: host, port: port).get()
+        return SSHServer(channel: channel, logger: logger, delegate: delegate)
     }
 }
 

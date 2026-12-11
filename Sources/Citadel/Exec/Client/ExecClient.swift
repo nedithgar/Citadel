@@ -1,6 +1,6 @@
 import Foundation
 import NIO
-@preconcurrency import NIOSSH
+import NIOSSH
 
 /// A channel handler that manages TTY (terminal) input/output for SSH command execution.
 /// This handler processes both incoming and outgoing data through the SSH channel.

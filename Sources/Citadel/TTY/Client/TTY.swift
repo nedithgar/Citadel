@@ -1,7 +1,7 @@
 import Foundation
 import Logging
 import NIO
-@preconcurrency import NIOSSH
+import NIOSSH
 import NIOConcurrencyHelpers
 
 /// Represents an error that occurred while processing TTY standard error output

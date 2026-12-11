@@ -251,6 +251,8 @@ This will create a channel that is connected to the SSH server, and then forward
 
 To use Citadel, first you need to create & start an SSH server, using your own authentication delegate:
 
+The authentication delegate must conform to `Sendable` because it is shared across connections on different event loops.
+
 ```swift
 import NIOSSH
 import Citadel
@@ -258,7 +260,7 @@ import Citadel
 // Create a custom authentication delegate that uses MongoDB to authenticate users
 // This is just an example, you can use any database you want
 // You can use public key authentication, password authentication, or both.
-struct MyCustomMongoDBAuthDelegate: NIOSSHServerUserAuthenticationDelegate {
+struct MyCustomMongoDBAuthDelegate: NIOSSHServerUserAuthenticationDelegate, Sendable {
     let db: MongoKitten.Database
 
     let supportedAuthenticationMethods: NIOSSHAvailableUserAuthenticationMethods = [.password, .publicKey]
