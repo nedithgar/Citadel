@@ -1,6 +1,6 @@
 @testable import Citadel
 import NIO
-@preconcurrency import NIOSSH
+import NIOSSH
 import XCTest
 import Foundation
 
@@ -439,9 +439,12 @@ final class WithExecTests: XCTestCase {
             private var sawChannelFailure = false
             private var exitStatus: Int?
 
-            init(eventLoop: EventLoop) {
-                successPromise = eventLoop.makePromise()
-                completionPromise = eventLoop.makePromise()
+            init(
+                successPromise: EventLoopPromise<Void>,
+                completionPromise: EventLoopPromise<(sawChannelFailure: Bool, exitStatus: Int?)>
+            ) {
+                self.successPromise = successPromise
+                self.completionPromise = completionPromise
             }
 
             func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
@@ -468,12 +471,21 @@ final class WithExecTests: XCTestCase {
             let exec = Exec(lifecycle: lifecycle)
             server.enableExec(withDelegate: exec)
 
-            let recorder = ReplyRecorder(eventLoop: client.eventLoop)
+            let successPromise = client.eventLoop.makePromise(of: Void.self)
+            let completionPromise = client.eventLoop.makePromise(of: (sawChannelFailure: Bool, exitStatus: Int?).self)
             let channel = try await Self.getRespectingCancellation(
                 client.eventLoop.flatSubmit {
                     let createChannel = client.eventLoop.makePromise(of: Channel.self)
                     client.session.sshHandler.value.createChannel(createChannel) { channel, _ in
-                        channel.pipeline.addHandler(recorder)
+                        do {
+                            try channel.pipeline.syncOperations.addHandler(ReplyRecorder(
+                                successPromise: successPromise,
+                                completionPromise: completionPromise
+                            ))
+                            return channel.eventLoop.makeSucceededVoidFuture()
+                        } catch {
+                            return channel.eventLoop.makeFailedFuture(error)
+                        }
                     }
                     return createChannel.futureResult
                 }
@@ -482,11 +494,11 @@ final class WithExecTests: XCTestCase {
             try await channel.triggerUserOutboundEvent(
                 SSHChannelRequestEvent.ExecRequest(command: "test", wantReply: true)
             )
-            try await Self.getRespectingCancellation(recorder.successPromise.futureResult)
+            try await Self.getRespectingCancellation(successPromise.futureResult)
 
             await lifecycle.triggerFailure()
 
-            let result = try await Self.getRespectingCancellation(recorder.completionPromise.futureResult)
+            let result = try await Self.getRespectingCancellation(completionPromise.futureResult)
             XCTAssertFalse(result.sawChannelFailure)
             XCTAssertEqual(result.exitStatus, 255)
         }

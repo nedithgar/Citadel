@@ -1,6 +1,6 @@
 import Foundation
 import NIO
-@preconcurrency import NIOSSH
+import NIOSSH
 
 /// A channel handler that manages TTY (terminal) input/output for SSH command execution.
 /// This handler processes both incoming and outgoing data through the SSH channel.
@@ -107,6 +107,8 @@ extension SSHClient {
     ///   - `SSHClient.CommandFailed` if the command returns a non-zero exit status
     ///   - `TTYSTDError` if there was output to stderr
     public func executeCommand(_ command: String, maxResponseSize: Int = .max) async throws -> ByteBuffer {
+        let session = self.session
+        let eventLoop = session.channel.eventLoop
         let promise = eventLoop.makePromise(of: ByteBuffer.self)
         
         let channel: Channel

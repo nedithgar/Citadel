@@ -62,6 +62,8 @@ extension SSHClient {
         onOpen: @escaping @Sendable (SSHRemotePortForward) async throws -> Void,
         handleChannel: @escaping @Sendable (Channel, SSHChannelType.ForwardedTCPIP) -> EventLoopFuture<Void>
     ) async throws {
+        let session = self.session
+        let eventLoop = session.channel.eventLoop
         let result = session.inboundChannelHandler.registerForwardedTCPIP(
             host: host,
             port: port,
@@ -78,9 +80,9 @@ extension SSHClient {
         defer { session.inboundChannelHandler.unregisterForwardedTCPIP(host: host, port: port) }
 
         let response = try await eventLoop.flatSubmit {
-            let responsePromise = self.eventLoop.makePromise(of: GlobalRequest.TCPForwardingResponse?.self)
+            let responsePromise = eventLoop.makePromise(of: GlobalRequest.TCPForwardingResponse?.self)
             self.logger.debug("Sending TCP forwarding request", metadata: ["host": "\(host)", "port": "\(port)"])
-            self.session.sshHandler.value.sendTCPForwardingRequest(
+            session.sshHandler.value.sendTCPForwardingRequest(
                 .listen(host: host, port: port),
                 promise: responsePromise
             )
@@ -101,9 +103,9 @@ extension SSHClient {
                 try await Task.sleep(for: .seconds(100_000))
             }
 
-            try await sendTCPIPForwardingCancellationRequest(host: host, port: port)
+            try await sendTCPIPForwardingCancellationRequest(host: host, port: port, session: session)
         } catch {
-            try await sendTCPIPForwardingCancellationRequest(host: host, port: port)
+            try await sendTCPIPForwardingCancellationRequest(host: host, port: port, session: session)
             throw error
         }
     }
@@ -119,9 +121,11 @@ extension SSHClient {
     /// - Throws: If the server rejects the cancellation request or if the request fails.
     private func sendTCPIPForwardingCancellationRequest(
         host: String,
-        port: Int
+        port: Int,
+        session: SSHClientSession
     ) async throws {
-        return try await eventLoop.flatSubmit { [eventLoop, sshHandler = self.session.sshHandler] in
+        let eventLoop = session.channel.eventLoop
+        return try await eventLoop.flatSubmit { [eventLoop, sshHandler = session.sshHandler] in
             let responsePromise = eventLoop.makePromise(of: GlobalRequest.TCPForwardingResponse?.self)
 
             sshHandler.value.sendTCPForwardingRequest(

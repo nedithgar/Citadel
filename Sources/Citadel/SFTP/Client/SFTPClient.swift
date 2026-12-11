@@ -516,7 +516,9 @@ extension SSHClient {
     public func openSFTP(
         logger: Logger = .init(label: "nl.orlandos.citadel.sftp")
     ) async throws -> SFTPClient {
-        try await eventLoop.flatSubmit { [eventLoop, sshHandler = session.sshHandler] in
+        let session = self.session
+        let eventLoop = session.channel.eventLoop
+        return try await eventLoop.flatSubmit { [eventLoop, sshHandler = session.sshHandler] in
             let createChannel = eventLoop.makePromise(of: Channel.self)
             let createClient = eventLoop.makePromise(of: SFTPClient.self)
             let timeoutCheck = eventLoop.makePromise(of: Void.self)

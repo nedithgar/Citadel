@@ -38,9 +38,11 @@ extension SSHClient {
     /// Creates a new direct TCP/IP channel. This channel type is used to open a TCP/IP connection to a remote host, through the remote SSH server.
     public func createDirectTCPIPChannel(
         using settings: SSHChannelType.DirectTCPIP,
-        initialize: @escaping (Channel) -> EventLoopFuture<Void>
+        initialize: @escaping @Sendable (Channel) -> EventLoopFuture<Void>
     ) async throws -> Channel {
-        return try await eventLoop.flatSubmit { [eventLoop, sshHandler = self.session.sshHandler] in
+        let session = self.session
+        let eventLoop = session.channel.eventLoop
+        return try await eventLoop.flatSubmit { [eventLoop, sshHandler = session.sshHandler] in
             let createdChannel = eventLoop.makePromise(of: Channel.self)
             sshHandler.value.createChannel(
                 createdChannel,

@@ -1,7 +1,7 @@
 import Foundation
 import Logging
 import NIO
-@preconcurrency import NIOSSH
+import NIOSSH
 import NIOConcurrencyHelpers
 
 /// Represents an error that occurred while processing TTY standard error output
@@ -305,6 +305,8 @@ extension SSHClient {
             }
         }
 
+        let session = self.session
+        let eventLoop = session.channel.eventLoop
         let channel = try await eventLoop.flatSubmit { [eventLoop, sshHandler = session.sshHandler] in
             let createChannel = eventLoop.makePromise(of: Channel.self)
             sshHandler.value.createChannel(createChannel) { channel, _ in
