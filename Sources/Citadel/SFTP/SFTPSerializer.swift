@@ -5,7 +5,7 @@ final class SFTPMessageSerializer: MessageToByteEncoder {
     
     func encode(data: SFTPMessage, out: inout ByteBuffer) throws {
         let lengthIndex = out.writerIndex
-        out.moveWriterIndex(forwardBy: 4)
+        out.writeInteger(UInt32(0))
         
         switch data {
         case .initialize(let initialize):
@@ -126,11 +126,12 @@ final class SFTPMessageSerializer: MessageToByteEncoder {
             out.writeInteger(readlink.requestId)
             out.writeSSHString(readlink.path)
         case .rename(let rename):
-            out.writeInteger(SFTPMessage.Rename.id.rawValue)
+            out.writeInteger(data.messageType.rawValue)
             out.writeInteger(rename.requestId)
+            if rename.usesPosixRename { out.writeSSHString(SFTPClient.posixRenameExtension) }
             out.writeSSHString(rename.oldPath)
             out.writeSSHString(rename.newPath)
-            out.writeInteger(rename.flags)
+            if !rename.usesPosixRename { out.writeInteger(rename.flags) }
         }
         
         let length = out.writerIndex - lengthIndex - 4

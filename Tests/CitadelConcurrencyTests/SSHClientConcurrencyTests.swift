@@ -332,7 +332,7 @@ private struct ClientTestAuthenticator: NIOSSHServerUserAuthenticationDelegate, 
     }
 }
 
-private final class ClientTestServer: Sendable {
+final class ClientTestServer: Sendable {
     let group: MultiThreadedEventLoopGroup
     let listener: Channel
     var port: Int { listener.localAddress!.port! }
@@ -367,10 +367,11 @@ private final class ClientTestServer: Sendable {
     }
 }
 
-private func withClientTestServer(
+func withClientTestServer(
     authenticates: Bool = false,
     acceptsJumps: Bool = false,
     onJump: @escaping @Sendable () -> Void = {},
+    onSession: (@Sendable (Channel) -> EventLoopFuture<Void>)? = nil,
     _ body: @Sendable (ClientTestServer) async throws -> Void
 ) async throws {
     let group = MultiThreadedEventLoopGroup(numberOfThreads: 2)
@@ -383,6 +384,7 @@ private func withClientTestServer(
                 try channel.pipeline.syncOperations.addHandler(NIOSSHHandler(
                     role: .server(configuration), allocator: channel.allocator,
                     inboundChildChannelInitializer: { channel, type in
+                        if case .session = type, let onSession { return onSession(channel) }
                         guard acceptsJumps, case .directTCPIP = type else {
                             return channel.eventLoop.makeSucceededVoidFuture()
                         }

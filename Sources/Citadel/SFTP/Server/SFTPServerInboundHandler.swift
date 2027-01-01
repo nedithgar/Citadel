@@ -1,12 +1,12 @@
 import Foundation
 import NIO
-import NIOSSH
 import Logging
 
 struct SFTPDirectoryHandleIterator {
     var listing = [SFTPFileListing]()
 }
 
+/// SSH subsystem negotiation is complete here. SFTP errors must never produce another SSH request reply.
 final class SFTPServerInboundHandler: ChannelInboundHandler {
     typealias InboundIn = SFTPMessage
     
@@ -30,9 +30,7 @@ final class SFTPServerInboundHandler: ChannelInboundHandler {
     
     func initialize(command: SFTPMessage.Initialize, context: ChannelHandlerContext) {
         guard command.version >= .v3 else {
-            return context.channel.triggerUserOutboundEvent(ChannelFailureEvent()).whenComplete { _ in
-                context.channel.close(promise: nil)
-            }
+            return context.channel.close(promise: nil)
         }
         
         context.writeAndFlush(
@@ -102,9 +100,7 @@ final class SFTPServerInboundHandler: ChannelInboundHandler {
                         )
                     )
                 }.flatMapError { _ in
-                    context.channel.triggerUserOutboundEvent(ChannelFailureEvent()).flatMap {
-                        context.channel.close()
-                    }
+                    context.channel.close()
                 }
             }
         } else if directories[id] != nil {
@@ -155,9 +151,7 @@ final class SFTPServerInboundHandler: ChannelInboundHandler {
                     )
                 }
             }.flatMapError { _ in
-                context.channel.triggerUserOutboundEvent(ChannelFailureEvent()).flatMap {
-                    context.channel.close()
-                }
+                context.channel.close()
             }
         }
     }
@@ -178,9 +172,7 @@ final class SFTPServerInboundHandler: ChannelInboundHandler {
                     )
                 )
             }.flatMapError { _ in
-                context.channel.triggerUserOutboundEvent(ChannelFailureEvent()).flatMap {
-                    context.channel.close()
-                }
+                context.channel.close()
             }
         }
     }
@@ -207,9 +199,7 @@ final class SFTPServerInboundHandler: ChannelInboundHandler {
                 )
             )
         }.flatMapError { _ in
-            context.channel.triggerUserOutboundEvent(ChannelFailureEvent()).flatMap {
-                context.channel.close()
-            }
+            context.channel.close()
         }
     }
     
@@ -234,9 +224,7 @@ final class SFTPServerInboundHandler: ChannelInboundHandler {
                 )
             )
         }.flatMapError { _ in
-            context.channel.triggerUserOutboundEvent(ChannelFailureEvent()).flatMap {
-                context.channel.close()
-            }
+            context.channel.close()
         }
     }
     
@@ -582,9 +570,7 @@ final class SFTPServerInboundHandler: ChannelInboundHandler {
             rename(command: command, context: context)
         case .version, .handle, .status, .data, .attributes, .name:
             // Client cannot send these messages
-            context.channel.triggerUserOutboundEvent(ChannelFailureEvent()).whenComplete { _ in
-                context.channel.close(promise: nil)
-            }
+            context.channel.close(promise: nil)
         }
     }
     

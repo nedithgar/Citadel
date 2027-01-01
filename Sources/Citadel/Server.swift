@@ -23,15 +23,19 @@ final class SubsystemHandler: ChannelDuplexHandler {
     typealias OutboundIn = SSHChannelData
     typealias OutboundOut = SSHChannelData
     
-    let shell: ShellDelegate?
-    let sftp: SFTPDelegate?
-    let eventLoop: EventLoop
-    var configured: EventLoopPromise<Void>
-    
-    init(sftp: SFTPDelegate?, shell: ShellDelegate?, eventLoop: EventLoop) {
+    private let shell: ShellDelegate?
+    private let sftp: SFTPDelegate?
+    private let username: String?
+    private let execEnabled: Bool
+    private let configured: EventLoopPromise<Void>
+    // A rejected subsystem leaves the session available for another start request.
+    private var programStarted = false
+
+    init(sftp: SFTPDelegate?, shell: ShellDelegate?, execEnabled: Bool, username: String?, eventLoop: EventLoop) {
         self.sftp = sftp
         self.shell = shell
-        self.eventLoop = eventLoop
+        self.execEnabled = execEnabled
+        self.username = username
         self.configured = eventLoop.makePromise()
     }
     
@@ -52,8 +56,11 @@ final class SubsystemHandler: ChannelDuplexHandler {
     func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
         switch event {
         case let event as SSHChannelRequestEvent.ExecRequest:
+            guard !programStarted else { return reject(wantReply: event.wantReply, on: context.channel) }
+            programStarted = execEnabled
             context.fireUserInboundEventTriggered(event)
-        case is SSHChannelRequestEvent.ShellRequest:
+        case let event as SSHChannelRequestEvent.ShellRequest:
+            guard !programStarted else { return reject(wantReply: event.wantReply, on: context.channel) }
             guard let shell = shell, let parent = context.channel.parent else {
                 _ = context.channel.triggerUserOutboundEvent(ChannelFailureEvent()).flatMap {
                     self.configured.succeed(())
@@ -70,6 +77,7 @@ final class SubsystemHandler: ChannelDuplexHandler {
                     username: handler.username
                 )
             }.flatMap { () -> EventLoopFuture<Void> in
+                self.programStarted = true
                 let promise = context.eventLoop.makePromise(of: Void.self)
                 context.channel.triggerUserOutboundEvent(ChannelSuccessEvent(), promise: promise)
                 self.configured.succeed(())
@@ -77,39 +85,44 @@ final class SubsystemHandler: ChannelDuplexHandler {
             }.whenFailure { _ in
                 context.channel.triggerUserOutboundEvent(ChannelFailureEvent(), promise: nil)
             }
-        case let event as SSHChannelRequestEvent.SubsystemRequest:
-            switch event.subsystem {
-            case "sftp":
-                guard let sftp = sftp, let parent = context.channel.parent else {
-                    context.channel.close(promise: nil)
-                    self.configured.succeed(())
-                    return
-                }
-                
-                parent.pipeline.handler(type: NIOSSHHandler.self).flatMap { handler in
-                    SFTPServerSubsystem.setupChannelHanders(
-                        channel: context.channel,
-                        sftp: sftp,
-                        logger: .init(label: "nl.orlandos.citadel.sftp-server"),
-                        username: handler.username
-                    )
-                }.flatMap { () -> EventLoopFuture<Void> in
-                    let promise = context.eventLoop.makePromise(of: Void.self)
-                    context.channel.triggerUserOutboundEvent(ChannelSuccessEvent(), promise: promise)
-                    self.configured.succeed(())
-                    return promise.futureResult
-                }.whenFailure { _ in
-                    context.channel.triggerUserOutboundEvent(ChannelFailureEvent(), promise: nil)
-                }
-            default:
-                context.fireUserInboundEventTriggered(event)
+        case let request as SSHChannelRequestEvent.SubsystemRequest:
+            let channel = context.channel
+            guard !programStarted, request.subsystem == "sftp", let sftp else {
+                return reject(wantReply: request.wantReply, on: channel)
             }
+
+            // Finish setup on this event loop before replying or processing another request.
+            do {
+                try SFTPServerSubsystem.installHandlers(
+                    after: context, sftp: sftp,
+                    logger: .init(label: "nl.orlandos.citadel.sftp-server"), username: username
+                )
+            } catch {
+                return reject(wantReply: request.wantReply, on: channel)
+            }
+            programStarted = true
+            if request.wantReply {
+                // A failed confirmation write must never generate a second reply.
+                channel.triggerUserOutboundEvent(ChannelSuccessEvent()).whenFailure { _ in
+                    channel.close(promise: nil)
+                }
+            }
+            configured.succeed(())
         default:
             context.fireUserInboundEventTriggered(event)
         }
     }
-    
+
+    private func reject(wantReply: Bool, on channel: Channel) {
+        guard wantReply else { return }
+        channel.triggerUserOutboundEvent(ChannelFailureEvent()).whenFailure { _ in
+            channel.close(promise: nil)
+        }
+    }
+
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        // Bytes received while the session is idle must not reach a later subsystem.
+        guard programStarted else { return }
         configured.futureResult.whenSuccess {
             context.fireChannelRead(data)
         }
@@ -155,17 +168,14 @@ final class CitadelServerDelegate: Sendable, GlobalRequestDelegate {
     public func initializeSshChildChannel(_ channel: Channel, _ channelType: SSHChannelType, username: String?) -> NIOCore.EventLoopFuture<Void> {
         switch channelType {
         case .session:
-            var handlers = [ChannelHandler]()
-            
-            handlers.append(SubsystemHandler(
-                sftp: self.sftp,
-                shell: self.shell,
-                eventLoop: channel.eventLoop
-            ))
-            
-            handlers.append(ExecHandler(delegate: exec, username: username))
-            
-            return channel.pipeline.addHandlers(handlers)
+            let exec = self.exec
+            return channel.pipeline.addHandlers(
+                SubsystemHandler(
+                    sftp: self.sftp, shell: self.shell, execEnabled: exec != nil,
+                    username: username, eventLoop: channel.eventLoop
+                ),
+                ExecHandler(delegate: exec, username: username)
+            )
         case .directTCPIP(let request):
             guard let delegate = directTCPIP else {
                 return channel.eventLoop.makeFailedFuture(CitadelError.unsupported)
