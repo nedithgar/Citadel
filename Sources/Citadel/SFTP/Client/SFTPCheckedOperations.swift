@@ -15,9 +15,9 @@ extension SFTPClient {
         advertised.contains { $0.0 == posixRenameExtension && $0.1 == "1" }
     }
 
-    /// Reflects the capabilities negotiated on this subsystem channel.
+    /// Reflects the capabilities negotiated on this SFTP channel.
     public var supportsAtomicReplacement: Bool {
-        negotiatedPosixRename.withLockedValue { $0 }
+        negotiatedPosixRename
     }
 
     /// Replace a destination with POSIX rename semantics. Never emulate this with remove + rename.

@@ -5,6 +5,12 @@ final class SSHChannelDataUnwrapper: ChannelInboundHandler {
     typealias InboundIn = SSHChannelData
     typealias InboundOut = ByteBuffer
 
+    private let onStandardError: (@Sendable (ByteBuffer) -> Void)?
+
+    init(onStandardError: (@Sendable (ByteBuffer) -> Void)? = nil) {
+        self.onStandardError = onStandardError
+    }
+
     func handlerAdded(context: ChannelHandlerContext) {
         context.channel.setOption(ChannelOptions.allowRemoteHalfClosure, value: true).whenFailure { error in
             context.fireErrorCaught(error)
@@ -16,6 +22,10 @@ final class SSHChannelDataUnwrapper: ChannelInboundHandler {
 
         guard case .byteBuffer(let bytes) = data.data else {
             fatalError("Unexpected read type")
+        }
+
+        if case .stdErr = data.type, let onStandardError {
+            return onStandardError(bytes)
         }
 
         guard case .channel = data.type else {

@@ -4,14 +4,12 @@ import NIOConcurrencyHelpers
 import NIOSSH
 import Logging
 
-/// The SFTP client does not concern itself with the created SSH subsystem channel.
-///
-/// Per specification, SFTP could be used over other transport layers, too.
+/// An SFTP v3 session with the extensions negotiated on its SSH channel.
 public final class SFTPClient: Sendable {
     /// The SSH child channel created for this connection.
-    fileprivate let channel: Channel
+    private let channel: Channel
     
-    /// A monotonically increasing counter for gneerating request IDs.
+    /// A monotonically increasing counter for generating request IDs.
     private let _nextRequestId = NIOLockedValueBox<UInt32>(0)
 
     private func incrementAndGetNextRequestId() -> UInt32 {
@@ -22,46 +20,21 @@ public final class SFTPClient: Sendable {
     }
     
     /// In-flight request ID tracker.
-    fileprivate let responses: SFTPResponses
-    let negotiatedPosixRename = NIOLockedValueBox(false)
+    private let responses: SFTPResponses
+    let negotiatedPosixRename: Bool
     
-    /// What it says on the tin.
+    /// The logger used for this SFTP session.
     public let logger: Logger
     
-    fileprivate init(channel: Channel, responses: SFTPResponses, logger: Logger) {
+    fileprivate init(channel: Channel, responses: SFTPResponses, version: SFTPMessage.Version, logger: Logger) {
         self.channel = channel
         self.responses = responses
+        self.negotiatedPosixRename = Self.supportsPosixRename(version.extensionData)
         self.logger = logger
     }
 
     public func close() async throws {
         try await self.channel.close()
-    }
-    
-    fileprivate static func setupChannelHanders(channel: Channel, logger: Logger) -> EventLoopFuture<SFTPClient> {
-        let responses = SFTPResponses(sftpVersion: channel.eventLoop.makePromise())
-        
-        let deserializeHandler = ByteToMessageHandler(SFTPMessageParser())
-        let serializeHandler = MessageToByteHandler(SFTPMessageSerializer())
-        let sftpInboundHandler = SFTPClientInboundHandler(responses: responses, logger: logger)
-        
-        return channel.pipeline.addHandlers(
-            SSHChannelDataUnwrapper(),
-            SSHOutboundChannelDataWrapper(),
-            deserializeHandler,
-            serializeHandler,
-            sftpInboundHandler,
-            CloseErrorHandler(logger: logger)
-        ).map {
-            let client = SFTPClient(channel: channel, responses: responses, logger: logger)
-
-            client.channel.closeFuture.whenComplete { _ in
-                logger.info("SFTP channel closed")
-                logger.trace("SFTP shutdown, failing any remaining incomplete requests")
-                responses.close()
-            }
-            return client
-        }
     }
     
     /// True if the SFTP connection is still open, false otherwise.
@@ -452,7 +425,7 @@ public final class SFTPClient: Sendable {
 }
 
 extension SSHClient {
-    /// Open a SFTP subchannel over the SSH connection using the `sftp` subsystem.
+    /// Open an SFTP subchannel over the SSH connection using the `sftp` subsystem.
     ///
     /// - Parameters:
     ///   - logger: A logger to use for logging SFTP operations. Creates a new logger by default.
@@ -496,12 +469,14 @@ extension SSHClient {
         }
     }
     
-    /// Open a SFTP subchannel over the SSH connection using the `sftp` subsystem.
+    /// Open an SFTP subchannel over the SSH connection using the `sftp` subsystem.
     ///
     /// - Parameters:
     ///   - logger: A logger to use for logging SFTP operations. Creates a new logger by default.
     /// - Returns: An initialized SFTP client
-    /// - Throws: SFTPError if connection fails or version is unsupported
+    /// - Throws: `CitadelError.channelFailure` if SSH rejects the request,
+    ///   `SFTPError.missingResponse` if startup exceeds 15 seconds, or
+    ///   `SFTPError.unsupportedVersion` if the server does not negotiate SFTP v3.
     ///
     /// ## Example
     /// ```swift
@@ -517,69 +492,89 @@ extension SSHClient {
     public func openSFTP(
         logger: Logger = .init(label: "nl.orlandos.citadel.sftp")
     ) async throws -> SFTPClient {
+        try await openSFTP(server: .subsystem("sftp"), logger: logger)
+    }
+
+    /// OpenSSH supports both a named subsystem and an explicit remote server command.
+    internal enum SFTPServer: Sendable {
+        case subsystem(String)
+        case command(String)
+
+        fileprivate var requestName: String {
+            switch self {
+            case .subsystem: return "subsystem"
+            case .command: return "exec"
+            }
+        }
+
+        fileprivate func request(on channel: Channel) -> EventLoopFuture<Void> {
+            switch self {
+            case .subsystem(let name):
+                return channel.triggerUserOutboundEvent(
+                    SSHChannelRequestEvent.SubsystemRequest(subsystem: name, wantReply: true)
+                )
+            case .command(let command):
+                return channel.triggerUserOutboundEvent(
+                    SSHChannelRequestEvent.ExecRequest(command: command, wantReply: true)
+                )
+            }
+        }
+    }
+
+    internal func openSFTP(
+        server: SFTPServer,
+        logger: Logger = .init(label: "nl.orlandos.citadel.sftp"),
+        timeout: TimeAmount = .seconds(15)
+    ) async throws -> SFTPClient {
         let session = self.session
         let eventLoop = session.channel.eventLoop
-        return try await eventLoop.flatSubmit { [eventLoop, sshHandler = session.sshHandler] in
-            let createChannel = eventLoop.makePromise(of: Channel.self)
-            let createClient = eventLoop.makePromise(of: SFTPClient.self)
-            let timeoutCheck = eventLoop.makePromise(of: Void.self)
-            
-            sshHandler.value.createChannel(createChannel) { channel, _ in
-                SFTPClient.setupChannelHanders(channel: channel, logger: logger)
-                    .map { client in
-                        createClient.succeed(client)
-                    }
-            }
-            
-            timeoutCheck.futureResult.whenFailure { _ in
-                logger.warning("SFTP subsystem request or initialize message received no reply after 15 seconds. Likely the result of opening too many SFTPClient handles.")
-            }
-            
-            eventLoop.scheduleTask(in: .seconds(15)) {
-                timeoutCheck.fail(SFTPError.missingResponse)
-                createChannel.fail(SFTPError.missingResponse)
-                createClient.fail(SFTPError.missingResponse)
-            }
-            
-            return createChannel.futureResult.flatMap { channel in
-                let openSubsystem = eventLoop.makePromise(of: Void.self)
+        return try await eventLoop.flatSubmit { [sshHandler = session.sshHandler] in
+            let created = eventLoop.makePromise(of: Channel.self)
+            let version = eventLoop.makePromise(of: SFTPMessage.Version.self)
+            let responses = SFTPResponses()
 
-                logger.debug("SFTP requesting subsystem")
+            // One deadline covers channel creation, SSH confirmation and SSH_FXP_VERSION.
+            let deadline = eventLoop.scheduleTask(in: timeout) {
+                logger.warning("SFTP startup timed out (SSH \(server.requestName) request)")
+                version.fail(SFTPError.missingResponse)
+            }
+            version.futureResult.whenComplete { _ in deadline.cancel() }
 
-                channel.triggerUserOutboundEvent(
-                    SSHChannelRequestEvent.SubsystemRequest(
-                        subsystem: "sftp",
-                        wantReply: true
-                    ),
-                    promise: openSubsystem
-                )
-                return openSubsystem.futureResult
-            }.flatMap {
-                logger.debug("SFTP subsystem request completed")
-                return createClient.futureResult
-            }.flatMap { (client: SFTPClient) in
-                timeoutCheck.succeed(())
-                
-                let initializeMessage = SFTPMessage.initialize(.init(version: .v3))
-                
-                logger.debug("SFTP start with version \(SFTPProtocolVersion.v3)")
-                logger.trace("SFTP OUT: \(initializeMessage.debugDescription)")
-                //logger.trace("SFTP OUT: \(initializeMessage.debugRawBytesRepresentation)")
-
-                return client.channel.writeAndFlush(initializeMessage).flatMap {
-                    return client.responses.sftpVersion.futureResult
-                }.flatMapThrowing { serverVersion in
-                    guard serverVersion.version >= .v3 else {
-                        logger.warning("SFTP ERROR: Server version is unrecognized: \(serverVersion.version.rawValue)")
-                        throw SFTPError.unsupportedVersion(serverVersion.version)
-                    }
-                    
-                    client.negotiatedPosixRename.withLockedValue {
-                        $0 = SFTPClient.supportsPosixRename(serverVersion.extensionData)
-                    }
-                    logger.info("SFTP connection opened and ready")
-                    return client
+            sshHandler.value.createChannel(created) { channel, _ in
+                channel.closeFuture.whenComplete { _ in
+                    logger.info("SFTP channel closed")
+                    version.fail(SFTPError.connectionClosed)
+                    responses.close()
                 }
+                return channel.eventLoop.makeCompletedFuture {
+                    try channel.pipeline.syncOperations.addHandlers(
+                        // OpenSSH's sftp-server -e writes diagnostics outside the SFTP byte stream.
+                        SSHChannelDataUnwrapper { bytes in
+                            logger.trace("SFTP server wrote \(bytes.readableBytes) bytes to stderr")
+                        },
+                        SSHOutboundChannelDataWrapper(),
+                        ByteToMessageHandler(SFTPMessageParser()),
+                        MessageToByteHandler(SFTPMessageSerializer()),
+                        SFTPClientInboundHandler(responses: responses, version: version, logger: logger),
+                        CloseErrorHandler(logger: logger)
+                    )
+                }
+            }
+
+            created.futureResult.cascadeFailure(to: version)
+            created.futureResult.whenSuccess { channel in
+                // A channel can become active after the caller has already timed out.
+                version.futureResult.whenFailure { _ in channel.close(promise: nil) }
+                guard version.futureResult.assumeIsolated().result == nil else { return }
+
+                logger.debug("SFTP sending SSH \(server.requestName) request")
+                // This future tracks the write. The inbound handler receives the SSH reply.
+                server.request(on: channel).cascadeFailure(to: version)
+            }
+
+            return created.futureResult.and(version.futureResult).map { channel, version in
+                logger.info("SFTP connection opened and ready")
+                return SFTPClient(channel: channel, responses: responses, version: version, logger: logger)
             }
         }.get()
     }
@@ -587,30 +582,13 @@ extension SSHClient {
 
 /// A tracker for in-flight SFTP requests. Request IDs are allocated by `SFTPClient`.
 final class SFTPResponses: Sendable {
-    let _initialized: NIOLockedValueBox<Bool> = NIOLockedValueBox<Bool>(false)
-    var isInitialized: Bool {
-        get { _initialized.withLockedValue { $0 } }
-        set { _initialized.withLockedValue { $0 = newValue } }
-    }
-    let sftpVersion: EventLoopPromise<SFTPMessage.Version>
     let _responses = NIOLockedValueBox<[UInt32: EventLoopPromise<SFTPResponse>]>([:])
     var responses: [UInt32: EventLoopPromise<SFTPResponse>] {
         get { _responses.withLockedValue { $0 } }
         set { _responses.withLockedValue { $0 = newValue } }
     }
     
-    init(sftpVersion: EventLoopPromise<SFTPMessage.Version>) {
-        self.sftpVersion = sftpVersion
-        
-        sftpVersion.futureResult.whenSuccess { [weak self] _ in
-            self?.isInitialized = true
-        }
-    }
-    
     func close() {
-        self.isInitialized = false
-        self.sftpVersion.fail(SFTPError.connectionClosed)
-        
         for promise in self.responses.values {
             promise.fail(SFTPError.connectionClosed)
         }
