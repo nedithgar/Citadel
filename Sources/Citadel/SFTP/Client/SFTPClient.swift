@@ -23,6 +23,7 @@ public final class SFTPClient: Sendable {
     
     /// In-flight request ID tracker.
     fileprivate let responses: SFTPResponses
+    let negotiatedPosixRename = NIOLockedValueBox(false)
     
     /// What it says on the tin.
     public let logger: Logger
@@ -573,6 +574,9 @@ extension SSHClient {
                         throw SFTPError.unsupportedVersion(serverVersion.version)
                     }
                     
+                    client.negotiatedPosixRename.withLockedValue {
+                        $0 = SFTPClient.supportsPosixRename(serverVersion.extensionData)
+                    }
                     logger.info("SFTP connection opened and ready")
                     return client
                 }

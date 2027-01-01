@@ -28,6 +28,7 @@ enum SFTPRequest: CustomDebugStringConvertible, Sendable {
     case write(SFTPMessage.WriteFile)
     case mkdir(SFTPMessage.MkDir)
     case stat(SFTPMessage.Stat)
+    case lstat(SFTPMessage.LStat)
     case fstat(SFTPMessage.FileStat)
     case readdir(SFTPMessage.ReadDir)
     case opendir(SFTPMessage.OpenDir)
@@ -52,6 +53,8 @@ enum SFTPRequest: CustomDebugStringConvertible, Sendable {
             case .write(let message):
                 return message.requestId
             case .mkdir(let message):
+                return message.requestId
+            case .lstat(let message):
                 return message.requestId
             case .stat(let message):
                 return message.requestId
@@ -89,6 +92,8 @@ enum SFTPRequest: CustomDebugStringConvertible, Sendable {
             return .write(message)
         case .mkdir(let message):
             return .mkdir(message)
+        case .lstat(let message):
+            return .lstat(message)
         case .stat(let message):
             return .stat(message)
         case .fstat(let message):
@@ -117,6 +122,7 @@ enum SFTPRequest: CustomDebugStringConvertible, Sendable {
         case .read(let message): return message.debugDescription
         case .write(let message): return message.debugDescription
         case .mkdir(let message): return message.debugDescription
+        case .lstat(let message): return message.debugDescription
         case .stat(let message): return message.debugDescription
         case .fstat(let message): return message.debugDescription
         case .readdir(let message): return message.debugDescription
@@ -372,6 +378,7 @@ public enum SFTPMessage: Sendable {
         public var oldPath: String
         public var newPath: String
         public var flags: UInt32
+        var usesPosixRename = false
 
         public var debugDescription: String { "{\(self.requestId)}(\(self.oldPath),\(self.newPath),\(self.flags))" }
         fileprivate var debugVariantWithoutLargeData: Self { self }
@@ -585,6 +592,7 @@ public enum SFTPMessage: Sendable {
     case rename(Rename)
     
     public var messageType: SFTPMessageType {
+        if case .rename(let rename) = self, rename.usesPosixRename { return .extended }
         switch self {
         case
                 .initialize(let message as SFTPMessageContent),

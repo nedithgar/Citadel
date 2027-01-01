@@ -44,7 +44,7 @@ public struct ExecCommandStream {
 }
 
 /// Represents the output from an executed command, either stdout or stderr data
-public enum ExecCommandOutput {
+public enum ExecCommandOutput: Sendable {
     /// Standard output data as a byte buffer
     case stdout(ByteBuffer)
     /// Standard error data as a byte buffer 
@@ -72,7 +72,7 @@ public struct TTYOutput: AsyncSequence {
 }
 
 /// Allows writing data to a TTY's standard input and controlling terminal properties
-public struct TTYStdinWriter {
+public struct TTYStdinWriter: Sendable {
     internal let channel: Channel
 
     /// Write raw bytes to the TTY's standard input
@@ -262,30 +262,41 @@ extension SSHClient {
         ).output
     }
 
-    enum CommandMode {
+    enum CommandMode: Sendable {
         case pty(SSHChannelRequestEvent.PseudoTerminalRequest), tty(command: String?), command(String)
     }
 
     internal func _executeCommandStream(
         environment: [SSHChannelRequestEvent.EnvironmentRequest] = [],
-        mode: CommandMode
+        mode: CommandMode,
+        buffering: AsyncThrowingStream<ExecCommandOutput, Error>.Continuation.BufferingPolicy = .unbounded,
+        beforeDispatch: (@Sendable () async throws -> Void)? = nil,
+        capture: CommandCapture? = nil
     ) async throws -> (channel: Channel, output: AsyncThrowingStream<ExecCommandOutput, Error>) {
-        let (stream, streamContinuation) = AsyncThrowingStream<ExecCommandOutput, Error>.makeStream()
+        let (stream, streamContinuation) = AsyncThrowingStream<ExecCommandOutput, Error>.makeStream(bufferingPolicy: buffering)
 
         let hasReceivedChannelSuccess = NIOLockedValueBox<Bool>(false)
         let exitCode = NIOLockedValueBox<Int?>(nil)
 
         let handler = ExecCommandHandler(logger: logger) { channel, output in
             switch output {
-            case .stdout(let stdout):
-                streamContinuation.yield(.stdout(stdout))
-            case .stderr(let stderr):
-                streamContinuation.yield(.stderr(stderr))
+            case .stdout(let bytes), .stderr(let bytes):
+                let chunk: ExecCommandOutput
+                if case .stdout = output { chunk = .stdout(bytes) } else { chunk = .stderr(bytes) }
+                if let capture {
+                    if !capture.append(chunk) {
+                        streamContinuation.finish()
+                        channel.close(promise: nil)
+                    }
+                } else if case .dropped = streamContinuation.yield(chunk) {
+                    streamContinuation.finish(throwing: CitadelError.commandOutputTooLarge)
+                    channel.close(promise: nil)
+                }
             case .eof(let error):
                 self.logger.debug("EOF triggered, ending the command stream.")
                 if let error {
                     streamContinuation.finish(throwing: error)
-                } else if let exitCode = exitCode.withLockedValue({ $0 }), exitCode != 0 {
+                } else if capture == nil, let exitCode = exitCode.withLockedValue({ $0 }), exitCode != 0 {
                     streamContinuation.finish(throwing: CommandFailed(exitCode: exitCode))
                 } else {
                     streamContinuation.finish()
@@ -301,6 +312,7 @@ extension SSHClient {
                 }
             case .exit(let status):
                 self.logger.debug("Process exited with status code \(status). Will await on EOF for correct exit")
+                capture?.recordExit(status)
                 exitCode.withLockedValue({ $0 = status })
             }
         }
@@ -320,26 +332,29 @@ extension SSHClient {
             return createChannel.futureResult
         }.get()
 
-        for env in environment {
-            try await channel.triggerUserOutboundEvent(env)
+        do {
+            for env in environment {
+                try await channel.triggerUserOutboundEvent(env)
+            }
+            if case .pty(let request) = mode {
+                try await channel.triggerUserOutboundEvent(request)
+            }
+            try Task.checkCancellation()
+            try await beforeDispatch?()
+            try Task.checkCancellation()
+            switch mode {
+            case .pty, .tty:
+                try await channel.triggerUserOutboundEvent(SSHChannelRequestEvent.ShellRequest(wantReply: true))
+            case .command(let command):
+                try await channel.triggerUserOutboundEvent(SSHChannelRequestEvent.ExecRequest(
+                    command: command, wantReply: true
+                ))
+            }
+            return (channel, stream)
+        } catch {
+            channel.close(promise: nil)
+            throw error
         }
-
-        switch mode {
-        case .pty(let request):
-            try await channel.triggerUserOutboundEvent(request)
-            fallthrough
-        case .tty:
-            try await channel.triggerUserOutboundEvent(SSHChannelRequestEvent.ShellRequest(
-                wantReply: true
-            ))
-        case .command(let command):
-            try await channel.triggerUserOutboundEvent(SSHChannelRequestEvent.ExecRequest(
-                command: command,
-                wantReply: true
-            ))
-        }
-        
-        return (channel, stream)
     }
 
     /// Creates a pseudo-terminal (PTY) session and executes the provided closure with input/output streams
