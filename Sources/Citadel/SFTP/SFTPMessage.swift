@@ -373,6 +373,7 @@ public enum SFTPMessage: Sendable {
 
     public struct Rename: SFTPMessageContent, Sendable {
         public static let id = SFTPMessageType.rename
+        static let posixExtension = "posix-rename@openssh.com"
 
         public let requestId: UInt32
         public var oldPath: String

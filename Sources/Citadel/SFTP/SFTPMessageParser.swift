@@ -1,13 +1,16 @@
+import Foundation
 import NIO
 
 struct SFTPMessageParser: ByteToMessageDecoder {
     typealias InboundOut = SFTPMessage
+    var isServer = false
     
     mutating func decode(context: ChannelHandlerContext, buffer: inout ByteBuffer) throws -> DecodingState {
         let oldReaderIndex = buffer.readerIndex
         
+        guard let length = buffer.readInteger(as: UInt32.self) else { return .needMoreData }
+        guard length > 0 else { throw SFTPError.unknownMessage }
         guard
-            let length = buffer.readInteger(as: UInt32.self),
             let typeByte = buffer.readInteger(as: UInt8.self),
             var payload = buffer.readSlice(length: Int(length) - 1) // 1 for the already parsed type
         else {
@@ -19,8 +22,22 @@ struct SFTPMessageParser: ByteToMessageDecoder {
             throw SFTPError.unknownMessage
         }
         
+        let requestId = payload.getInteger(at: payload.readerIndex, as: UInt32.self)
+        do {
+            let message = try parse(type, payload: &payload)
+            context.fireChannelRead(wrapInboundOut(message))
+        } catch {
+            // A complete request with a known ID can be rejected without losing framing.
+            guard isServer, let requestId, [.extended, .lstat, .opendir, .readdir, .closeFile].contains(type)
+            else { throw error }
+            let code = error as? SFTPStatusCode ?? .badMessage
+            context.channel.writeAndFlush(SFTPMessage.serverStatus(requestId, code), promise: nil)
+        }
+        return .continue
+    }
+
+    private func parse(_ type: SFTPMessageType, payload: inout ByteBuffer) throws -> SFTPMessage {
         let message: SFTPMessage
-        
         switch type {
         case .initialize:
             guard let version = payload.readInteger(as: UInt32.self) else {
@@ -73,7 +90,8 @@ struct SFTPMessageParser: ByteToMessageDecoder {
         case .closeFile:
             guard
                 let requestId = payload.readInteger(as: UInt32.self),
-                let handle = payload.readSSHBuffer()
+                let handle = payload.readSSHBuffer(),
+                payload.readableBytes == 0
             else {
                 throw SFTPError.invalidPayload(type: type)
             }
@@ -213,7 +231,8 @@ struct SFTPMessageParser: ByteToMessageDecoder {
         case .lstat:
             guard
                 let requestId = payload.readInteger(as: UInt32.self),
-                let path = payload.readSSHString()
+                let path = payload.readSFTPPath(),
+                payload.readableBytes == 0
             else {
                 throw SFTPError.invalidPayload(type: type)
             }
@@ -241,7 +260,8 @@ struct SFTPMessageParser: ByteToMessageDecoder {
         case .opendir:
             guard
                 let requestId = payload.readInteger(as: UInt32.self),
-                let handle = payload.readSSHString()
+                let handle = payload.readSFTPPath(),
+                payload.readableBytes == 0
             else {
                 throw SFTPError.invalidPayload(type: type)
             }
@@ -255,7 +275,8 @@ struct SFTPMessageParser: ByteToMessageDecoder {
         case .readdir:
             guard
                 let requestId = payload.readInteger(as: UInt32.self),
-                let handle = payload.readSSHBuffer()
+                let handle = payload.readSSHBuffer(),
+                payload.readableBytes == 0
             else {
                 throw SFTPError.invalidPayload(type: type)
             }
@@ -423,11 +444,25 @@ struct SFTPMessageParser: ByteToMessageDecoder {
                     targetPath: targetPath
                 )
             )
-        case .extended, .extendedReply:
+        case .extended:
+            guard let requestId = payload.readInteger(as: UInt32.self),
+                  let name = payload.readSSHString() else { throw SFTPError.invalidPayload(type: type) }
+            guard name == SFTPMessage.Rename.posixExtension else { throw SFTPStatusCode.unsupportedOperation }
+            guard let oldPath = payload.readSFTPPath(), let newPath = payload.readSFTPPath(),
+                  payload.readableBytes == 0 else { throw SFTPError.invalidPayload(type: type) }
+            message = .rename(.init(requestId: requestId, oldPath: oldPath, newPath: newPath,
+                                    flags: 0, usesPosixRename: true))
+        case .extendedReply:
             throw SFTPError.invalidPayload(type: type)
         }
-        
-        context.fireChannelRead(wrapInboundOut(message))
-        return .continue
+        return message
+    }
+}
+
+private extension ByteBuffer {
+    // Never substitute replacement characters or pass embedded NULs to a filesystem delegate.
+    mutating func readSFTPPath() -> String? {
+        guard let bytes = readSSHBuffer(), !bytes.readableBytesView.contains(0) else { return nil }
+        return String(bytes: bytes.readableBytesView, encoding: .utf8)
     }
 }

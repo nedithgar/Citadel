@@ -394,7 +394,42 @@ public final class MyExecDelegate: ExecDelegate {
 
 ### SFTP Servers
 
-When you implement SFTP in Citadel, you're responsible for taking care of logistics. Be it through a backing MongoDB store, a real filesystem, or your S3 bucket.
+Register your filesystem with `server.enableSFTP(withDelegate:)`. Existing `SFTPDelegate` implementations can opt into the following capabilities.
+
+| Protocol | Server behavior |
+| --- | --- |
+| `SFTPPosixRenameDelegate` | Advertises `posix-rename@openssh.com` version 1 and calls `posixRename(oldPath:newPath:context:)`. Implement this with a single atomic replacement that leaves the destination intact on failure. Ordinary rename remains separate. |
+| `SFTPLinkAttributesDelegate` | Calls `linkAttributes(atPath:context:)` for `LSTAT`. Return attributes of the final link itself, including a dangling link. `STAT` still follows the link. Without this conformance both requests use `fileAttributes(atPath:context:)`. |
+| `SFTPPagedDirectoryHandle` | Return a fresh cursor from `openDirectory(atPath:context:)`. Each `READDIR` calls `readPage(maxEntries:context:)` for up to 100 entries. Return an empty array at EOF. Citadel serializes reads per cursor and calls `close()` on close or disconnect. |
+
+Legacy directory handles still implement `listFiles(context:)`. Citadel loads their listing on the first read. A paged handle only needs to implement `readPage` and, if it owns resources, `close`.
+
+For these operations, throw an `SFTPStatusCode` such as `.noSuchFile` or `.permissionDenied` to report a specific failure. Citadel returns the status with the original request ID and keeps the session open.
+
+### Interactive shell servers
+
+Register a `ShellDelegate` with `server.enableShell(withDelegate:)`. Citadel negotiates the SSH terminal request. Your delegate implements the terminal behavior or applies the settings to a PTY it owns. Citadel does not launch a system shell.
+
+```swift
+struct EchoShell: ShellDelegate {
+    func startShell(
+        inbound: AsyncStream<ShellClientEvent>,
+        outbound: ShellOutboundWriter,
+        context: SSHShellContext
+    ) async throws {
+        if let terminal = context.terminal {
+            try await outbound.writeAndFlush("Terminal \(terminal.term)\r\n")
+        }
+        for await case .stdin(let bytes) in inbound {
+            try await outbound.writeAndFlush(bytes)
+        }
+    }
+}
+```
+
+Shell delegates accept terminal requests by default. Override `acceptsPseudoTerminal(_:context:)` for a nonblocking policy check. `context.terminal` contains the terminal type, modes and initial dimensions, or is `nil` for a plain shell. `context.windowSize` provides the initial size and subsequent resizes in characters and pixels.
+
+For sustained output, await `writeAndFlush`. It suspends the writer when the peer stops reading and leaves other SSH channels available. Synchronous `write` remains available for short bursts. Exceeding the 256 KiB pending output limit with a synchronous write fails that shell with exit status 255. Returning from `startShell` drains accepted output before closing.
 
 ## Helpers
 
