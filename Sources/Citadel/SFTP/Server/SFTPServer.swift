@@ -89,28 +89,30 @@ public protocol SFTPDelegate: Sendable {
 }
 
 enum SFTPServerSubsystem {
-    static func setupChannelHanders(
-        channel: Channel,
+    static func installHandlers(
+        after context: ChannelHandlerContext,
         sftp: SFTPDelegate,
         logger: Logger,
         username: String?
-    ) -> EventLoopFuture<Void> {
+    ) throws {
         let deserializeHandler = ByteToMessageHandler(SFTPMessageParser())
         let serializeHandler = MessageToByteHandler(SFTPMessageSerializer())
         let sftpInboundHandler = SFTPServerInboundHandler(
             logger: logger,
             delegate: sftp,
-            eventLoop: channel.eventLoop,
+            eventLoop: context.eventLoop,
             username: username
         )
         
-        return channel.pipeline.addHandlers(
+        // The active subsystem must receive EOF before the exec handler can consume it.
+        try context.pipeline.syncOperations.addHandlers(
             SSHChannelDataUnwrapper(),
             SSHOutboundChannelDataWrapper(),
             deserializeHandler,
             serializeHandler,
             sftpInboundHandler,
-            CloseErrorHandler(logger: logger)
+            CloseErrorHandler(logger: logger),
+            position: .after(context.handler)
         )
     }
 }
