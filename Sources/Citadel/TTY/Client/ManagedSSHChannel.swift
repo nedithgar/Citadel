@@ -57,21 +57,26 @@ extension SSHClient {
         }
     }
 
-    /// Keep the terminal open for the lifetime of the operation. A stalled consumer cannot
-    /// silently lose bytes and leave its terminal emulator on a different screen.
+    /// Read from the SSH child channel on demand. A slow terminal stops receiving
+    /// window credit without suspending the other channels on the same connection.
     public func withManagedTerminal(
         _ request: SSHChannelRequestEvent.PseudoTerminalRequest,
         beforeDispatch: @escaping @Sendable () async throws -> Void,
         perform: @Sendable (AsyncThrowingStream<ExecCommandOutput, Error>, TTYStdinWriter) async throws -> Void
     ) async throws {
-        let (channel, events) = try await _executeCommandStream(
-            mode: .pty(request), buffering: .bufferingOldest(128), beforeDispatch: beforeDispatch
+        let session = self.session
+        let reads = ManagedTerminalReads(eventLoop: session.channel.eventLoop)
+        let handler = ExecCommandHandler(logger: logger) { _, output in reads.receive(output) }
+        let channel = try await openCommandChannel(
+            session: session, mode: .pty(request), handler: handler, manualReads: true, beforeDispatch: beforeDispatch
         )
         try await withTaskCancellationHandler {
             defer { channel.close(promise: nil) }
-            try await perform(events, TTYStdinWriter(channel: channel))
+            try Task.checkCancellation()
+            try await perform(reads.stream(on: channel), TTYStdinWriter(channel: channel))
             try Task.checkCancellation()
         } onCancel: {
+            reads.cancel()
             channel.close(promise: nil)
         }
     }

@@ -269,11 +269,10 @@ extension SSHClient {
     internal func _executeCommandStream(
         environment: [SSHChannelRequestEvent.EnvironmentRequest] = [],
         mode: CommandMode,
-        buffering: AsyncThrowingStream<ExecCommandOutput, Error>.Continuation.BufferingPolicy = .unbounded,
         beforeDispatch: (@Sendable () async throws -> Void)? = nil,
         capture: CommandCapture? = nil
     ) async throws -> (channel: Channel, output: AsyncThrowingStream<ExecCommandOutput, Error>) {
-        let (stream, streamContinuation) = AsyncThrowingStream<ExecCommandOutput, Error>.makeStream(bufferingPolicy: buffering)
+        let (stream, streamContinuation) = AsyncThrowingStream<ExecCommandOutput, Error>.makeStream()
 
         let hasReceivedChannelSuccess = NIOLockedValueBox<Bool>(false)
         let exitCode = NIOLockedValueBox<Int?>(nil)
@@ -288,9 +287,8 @@ extension SSHClient {
                         streamContinuation.finish()
                         channel.close(promise: nil)
                     }
-                } else if case .dropped = streamContinuation.yield(chunk) {
-                    streamContinuation.finish(throwing: CitadelError.commandOutputTooLarge)
-                    channel.close(promise: nil)
+                } else {
+                    streamContinuation.yield(chunk)
                 }
             case .eof(let error):
                 self.logger.debug("EOF triggered, ending the command stream.")
@@ -317,12 +315,30 @@ extension SSHClient {
             }
         }
 
-        let session = self.session
+        let channel = try await openCommandChannel(
+            session: session, environment: environment, mode: mode, handler: handler, beforeDispatch: beforeDispatch
+        )
+        return (channel, stream)
+    }
+
+    func openCommandChannel(
+        session: SSHClientSession,
+        environment: [SSHChannelRequestEvent.EnvironmentRequest] = [],
+        mode: CommandMode,
+        handler: ExecCommandHandler,
+        manualReads: Bool = false,
+        beforeDispatch: (@Sendable () async throws -> Void)?
+    ) async throws -> Channel {
         let eventLoop = session.channel.eventLoop
         let channel = try await eventLoop.flatSubmit { [eventLoop, sshHandler = session.sshHandler] in
             let createChannel = eventLoop.makePromise(of: Channel.self)
             sshHandler.value.createChannel(createChannel) { channel, _ in
-                channel.pipeline.addHandlers(handler)
+                if manualReads {
+                    return channel.setOption(ChannelOptions.autoRead, value: false).flatMap {
+                        channel.pipeline.addHandler(handler)
+                    }
+                }
+                return channel.pipeline.addHandler(handler)
             }
 
             eventLoop.scheduleTask(in: .seconds(15)) {
@@ -350,7 +366,7 @@ extension SSHClient {
                     command: command, wantReply: true
                 ))
             }
-            return (channel, stream)
+            return channel
         } catch {
             channel.close(promise: nil)
             throw error
