@@ -27,28 +27,9 @@ public protocol SFTPDirectoryHandle {
 }
 
 /// The context for the current SSH connection. This is passed to the delegate for each operation.
-public struct SSHContext {
+public struct SSHContext: Sendable {
     /// The username of the user that is connected to the SSH server.
     public let username: String?
-}
-
-public struct SSHShellContext {
-    public struct WindowSize {
-        public let columns: Int
-        public let rows: Int
-    }
-
-    public let session: SSHContext
-    internal let channel: Channel
-    public let windowSize: AsyncStream<WindowSize>
-
-    public var isClosed: Bool {
-        !channel.isActive
-    }
-
-    public func close(mode: CloseMode = .all) async throws {
-        try await channel.close(mode: mode)
-    }
 }
 
 /// The delegate for the SFTP subsystem. This is the interface that the SFTP subsystem uses to interact with the rest of the application. The delegate is responsible for implementing the various SFTP operations.
@@ -88,6 +69,42 @@ public protocol SFTPDelegate: Sendable {
     func rename(oldPath: String, newPath: String, flags: UInt32, context: SSHContext) async throws -> SFTPStatusCode
 }
 
+/// Opt in only if the backend can replace an existing destination atomically, like rename(2).
+/// A failed rename must leave the destination intact. Never implement this as remove then rename.
+public protocol SFTPPosixRenameDelegate: SFTPDelegate {
+    func posixRename(oldPath: String, newPath: String, context: SSHContext) async throws -> SFTPStatusCode
+}
+
+/// Implement this for filesystems with symbolic links. LSTAT inspects the final link itself.
+/// Legacy delegates retain their existing fileAttributes(atPath:context:) behavior.
+public protocol SFTPLinkAttributesDelegate: SFTPDelegate {
+    func linkAttributes(atPath path: String, context: SSHContext) async throws -> SFTPFileAttributes
+}
+
+/// A per-open directory cursor. Citadel requests one page per READDIR and serializes calls per handle.
+public protocol SFTPPagedDirectoryHandle: SFTPDirectoryHandle, Sendable {
+    /// Return at most maxEntries entries, or an empty array at end of directory.
+    func readPage(maxEntries: Int, context: SSHContext) async throws -> [SFTPPathComponent]
+
+    /// Release resources on CLOSE, early termination, or disconnect.
+    func close() async throws
+}
+
+extension SFTPPagedDirectoryHandle {
+    public func close() async throws {}
+
+    /// Compatibility for callers of the original eager API. The server uses readPage directly.
+    public func listFiles(context: SSHContext) async throws -> [SFTPFileListing] {
+        var pages: [SFTPFileListing] = []
+        while true {
+            try Task.checkCancellation()
+            let page = try await readPage(maxEntries: SFTPDirectoryCursor.pageSize, context: context)
+            if page.isEmpty { return pages }
+            pages.append(.init(path: page))
+        }
+    }
+}
+
 enum SFTPServerSubsystem {
     static func installHandlers(
         after context: ChannelHandlerContext,
@@ -95,7 +112,7 @@ enum SFTPServerSubsystem {
         logger: Logger,
         username: String?
     ) throws {
-        let deserializeHandler = ByteToMessageHandler(SFTPMessageParser())
+        let deserializeHandler = ByteToMessageHandler(SFTPMessageParser(isServer: true))
         let serializeHandler = MessageToByteHandler(SFTPMessageSerializer())
         let sftpInboundHandler = SFTPServerInboundHandler(
             logger: logger,

@@ -30,6 +30,7 @@ final class SubsystemHandler: ChannelDuplexHandler {
     private let configured: EventLoopPromise<Void>
     // A rejected subsystem leaves the session available for another start request.
     private var programStarted = false
+    private var terminal: SSHChannelRequestEvent.PseudoTerminalRequest?
 
     init(sftp: SFTPDelegate?, shell: ShellDelegate?, execEnabled: Bool, username: String?, eventLoop: EventLoop) {
         self.sftp = sftp
@@ -59,31 +60,34 @@ final class SubsystemHandler: ChannelDuplexHandler {
             guard !programStarted else { return reject(wantReply: event.wantReply, on: context.channel) }
             programStarted = execEnabled
             context.fireUserInboundEventTriggered(event)
-        case let event as SSHChannelRequestEvent.ShellRequest:
-            guard !programStarted else { return reject(wantReply: event.wantReply, on: context.channel) }
-            guard let shell = shell, let parent = context.channel.parent else {
-                _ = context.channel.triggerUserOutboundEvent(ChannelFailureEvent()).flatMap {
-                    self.configured.succeed(())
-                    return context.channel.close()
-                }
-                return
+        case let request as SSHChannelRequestEvent.PseudoTerminalRequest:
+            guard !programStarted, terminal == nil, let shell, !request.term.utf8.contains(0),
+                  shell.acceptsPseudoTerminal(request, context: SSHContext(username: username)) else {
+                return reject(wantReply: request.wantReply, on: context.channel)
             }
-            
-            parent.pipeline.handler(type: NIOSSHHandler.self).flatMap { handler in
-                ShellServerSubsystem.setupChannelHanders(
-                    channel: context.channel,
-                    shell: shell,
-                    logger: .init(label: "nl.orlandos.citadel.sftp-server"),
-                    username: handler.username
-                )
-            }.flatMap { () -> EventLoopFuture<Void> in
-                self.programStarted = true
-                let promise = context.eventLoop.makePromise(of: Void.self)
-                context.channel.triggerUserOutboundEvent(ChannelSuccessEvent(), promise: promise)
-                self.configured.succeed(())
-                return promise.futureResult
-            }.whenFailure { _ in
-                context.channel.triggerUserOutboundEvent(ChannelFailureEvent(), promise: nil)
+            terminal = request
+            confirm(wantReply: request.wantReply, on: context.channel)
+        case let size as SSHChannelRequestEvent.WindowChangeRequest where !programStarted:
+            guard let original = terminal else { return }
+            terminal = .init(
+                wantReply: original.wantReply, term: original.term,
+                terminalCharacterWidth: size.terminalCharacterWidth, terminalRowHeight: size.terminalRowHeight,
+                terminalPixelWidth: size.terminalPixelWidth, terminalPixelHeight: size.terminalPixelHeight,
+                terminalModes: original.terminalModes
+            )
+        case let request as SSHChannelRequestEvent.ShellRequest:
+            guard !programStarted, let shell else {
+                return reject(wantReply: request.wantReply, on: context.channel)
+            }
+            do {
+                let handler = try ShellServerInboundHandler(after: context)
+                programStarted = true
+                confirm(wantReply: request.wantReply, on: context.channel)
+                configured.succeed(())
+                handler.start(shell: shell, session: SSHContext(username: username),
+                              terminal: terminal, channel: context.channel)
+            } catch {
+                reject(wantReply: request.wantReply, on: context.channel)
             }
         case let request as SSHChannelRequestEvent.SubsystemRequest:
             let channel = context.channel
@@ -101,15 +105,18 @@ final class SubsystemHandler: ChannelDuplexHandler {
                 return reject(wantReply: request.wantReply, on: channel)
             }
             programStarted = true
-            if request.wantReply {
-                // A failed confirmation write must never generate a second reply.
-                channel.triggerUserOutboundEvent(ChannelSuccessEvent()).whenFailure { _ in
-                    channel.close(promise: nil)
-                }
-            }
+            confirm(wantReply: request.wantReply, on: channel)
             configured.succeed(())
         default:
             context.fireUserInboundEventTriggered(event)
+        }
+    }
+
+    private func confirm(wantReply: Bool, on channel: Channel) {
+        guard wantReply else { return }
+        // A failed confirmation write must never generate a second reply.
+        channel.triggerUserOutboundEvent(ChannelSuccessEvent()).whenFailure { _ in
+            channel.close(promise: nil)
         }
     }
 

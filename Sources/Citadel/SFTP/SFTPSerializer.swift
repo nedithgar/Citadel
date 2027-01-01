@@ -128,7 +128,7 @@ final class SFTPMessageSerializer: MessageToByteEncoder {
         case .rename(let rename):
             out.writeInteger(data.messageType.rawValue)
             out.writeInteger(rename.requestId)
-            if rename.usesPosixRename { out.writeSSHString(SFTPClient.posixRenameExtension) }
+            if rename.usesPosixRename { out.writeSSHString(SFTPMessage.Rename.posixExtension) }
             out.writeSSHString(rename.oldPath)
             out.writeSSHString(rename.newPath)
             if !rename.usesPosixRename { out.writeInteger(rename.flags) }

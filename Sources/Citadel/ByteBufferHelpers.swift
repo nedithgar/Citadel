@@ -23,10 +23,8 @@ extension ByteBuffer {
     /// Writes SSH string from String
     /// Note: NIOSSH has writeSSHString for various types, but the String version has different implementation
     mutating func writeSSHString(_ string: String) {
-        let oldWriterIndex = writerIndex
-        moveWriterIndex(forwardBy: 4)
+        writeInteger(UInt32(string.utf8.count))
         writeString(string)
-        setInteger(UInt32(writerIndex - oldWriterIndex - 4), at: oldWriterIndex)
     }
     
     /// Writes SSH string from Data

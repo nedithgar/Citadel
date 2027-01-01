@@ -2,28 +2,22 @@ import Foundation
 import NIO
 import Logging
 
-struct SFTPDirectoryHandleIterator {
-    var listing = [SFTPFileListing]()
-}
-
 /// SSH subsystem negotiation is complete here. SFTP errors must never produce another SSH request reply.
 final class SFTPServerInboundHandler: ChannelInboundHandler {
     typealias InboundIn = SFTPMessage
     
     let logger: Logger
     let delegate: SFTPDelegate
-    let initialized: EventLoopPromise<Void>
+    private var posixRenameDelegate: SFTPPosixRenameDelegate?
     var currentHandleID: UInt32 = 0
     var files = [UInt32: SFTPFileHandle]()
-    var directories = [UInt32: SFTPDirectoryHandle]()
-    var directoryListing = [UInt32: SFTPDirectoryHandleIterator]()
+    private var directories = [UInt32: SFTPDirectoryCursor]()
     var previousTask: EventLoopFuture<Void>
     let username: String?
     
     init(logger: Logger, delegate: SFTPDelegate, eventLoop: EventLoop, username: String?) {
         self.logger = logger
         self.delegate = delegate
-        self.initialized = eventLoop.makePromise()
         self.previousTask = eventLoop.makeSucceededVoidFuture()
         self.username = username
     }
@@ -33,11 +27,13 @@ final class SFTPServerInboundHandler: ChannelInboundHandler {
             return context.channel.close(promise: nil)
         }
         
+        // Dispatch extended requests only to the capability advertised on this channel.
+        posixRenameDelegate = delegate as? SFTPPosixRenameDelegate
         context.writeAndFlush(
             NIOAny(SFTPMessage.version(
                 .init(
                     version: .v3,
-                    extensionData: []
+                    extensionData: posixRenameDelegate == nil ? [] : [(SFTPMessage.Rename.posixExtension, "1")]
                 )
             )),
             promise: nil
@@ -76,9 +72,9 @@ final class SFTPServerInboundHandler: ChannelInboundHandler {
     }
     
     func closeFile(command: SFTPMessage.CloseFile, context: ChannelHandlerContext) {
-        guard let id: UInt32 = command.handle.getInteger(at: 0) else {
-            logger.error("bad SFTP file handle")
-            return
+        guard command.handle.readableBytes == 4,
+              let id: UInt32 = command.handle.getInteger(at: command.handle.readerIndex) else {
+            return context.channel.writeAndFlush(SFTPMessage.serverStatus(command.requestId, .failure), promise: nil)
         }
         
         if let file = files[id] {
@@ -103,27 +99,22 @@ final class SFTPServerInboundHandler: ChannelInboundHandler {
                     context.channel.close()
                 }
             }
-        } else if directories[id] != nil {
-            directories[id] = nil
-            directoryListing[id] = nil
-            
-            previousTask = previousTask.flatMap {
-                context.channel.writeAndFlush(
-                    SFTPMessage.status(
-                        SFTPMessage.Status(
-                            requestId: command.requestId,
-                            errorCode: .ok,
-                            message: "closed",
-                            languageTag: "EN"
-                        )
-                    )
-                )
+        } else if let worker = directories[id]?.close() {
+            // Keep the cursor reachable for cancellation if the channel closes during a read.
+            let channel = context.channel
+            let closed = channel.eventLoop.makePromise(of: SFTPStatusCode.self)
+            closed.completeWithTask { await worker.value }
+            closed.futureResult.whenSuccess { status in
+                self.directories[id] = nil
+                if channel.isActive {
+                    channel.writeAndFlush(SFTPMessage.serverStatus(command.requestId, status), promise: nil)
+                }
             }
         } else {
-            logger.error("unknown SFTP handle")
+            context.channel.writeAndFlush(SFTPMessage.serverStatus(command.requestId, .failure), promise: nil)
         }
     }
-    
+
     func readFile(command: SFTPMessage.ReadFile, context: ChannelHandlerContext) {
         previousTask = previousTask.flatMap {
             self.withFileHandle(command.handle, context: context) { file -> ByteBuffer in
@@ -228,42 +219,32 @@ final class SFTPServerInboundHandler: ChannelInboundHandler {
         }
     }
     
-    func stat(command: SFTPMessage.Stat, context: ChannelHandlerContext) {
-        let promise = context.eventLoop.makePromise(of: SFTPFileAttributes.self)
-        promise.completeWithTask {
-            try await self.delegate.fileAttributes(atPath: command.path, context: self.makeContext())
+    private func attributes(path: String, requestID: UInt32, followLinks: Bool, context: ChannelHandlerContext) {
+        let session = makeContext()
+        respond(requestID, on: context.channel) { [delegate] in
+            let attributes: SFTPFileAttributes
+            if !followLinks, let links = delegate as? SFTPLinkAttributesDelegate {
+                attributes = try await links.linkAttributes(atPath: path, context: session)
+            } else {
+                attributes = try await delegate.fileAttributes(atPath: path, context: session)
+            }
+            return .attributes(.init(requestId: requestID, attributes: attributes))
         }
-        
-        _ = promise.futureResult.flatMap { attributes -> EventLoopFuture<Void> in
-            context.writeAndFlush(
-                NIOAny(SFTPMessage.attributes(
-                    .init(
-                        requestId: command.requestId,
-                        attributes: attributes
-                    )
-                ))
-            )
-        }.flatMapErrorThrowing { _ in }
     }
-    
-    func lstat(command: SFTPMessage.LStat, context: ChannelHandlerContext) {
-        let promise = context.eventLoop.makePromise(of: SFTPFileAttributes.self)
-        promise.completeWithTask {
-            try await self.delegate.fileAttributes(atPath: command.path, context: self.makeContext())
+
+    private func respond(_ id: UInt32, on channel: Channel, operation: @escaping @Sendable () async throws -> SFTPMessage) {
+        let result = channel.eventLoop.makePromise(of: SFTPMessage.self)
+        result.completeWithTask { try await operation() }
+        result.futureResult.whenComplete { outcome in
+            guard channel.isActive else { return }
+            switch outcome {
+            case .success(let reply): channel.writeAndFlush(reply, promise: nil)
+            case .failure(let error):
+                channel.writeAndFlush(SFTPMessage.serverStatus(id, .init(delegateError: error)), promise: nil)
+            }
         }
-        
-        _ = promise.futureResult.flatMap { attributes -> EventLoopFuture<Void> in
-            context.writeAndFlush(
-                NIOAny(SFTPMessage.attributes(
-                    .init(
-                        requestId: command.requestId,
-                        attributes: attributes
-                    )
-                ))
-            )
-        }.flatMapErrorThrowing { _ in }
     }
-    
+
     func realPath(command: SFTPMessage.RealPath, context: ChannelHandlerContext) {
         let promise = context.eventLoop.makePromise(of: [SFTPPathComponent].self)
         promise.completeWithTask {
@@ -283,77 +264,43 @@ final class SFTPServerInboundHandler: ChannelInboundHandler {
     }
     
     func openDir(command: SFTPMessage.OpenDir, context: ChannelHandlerContext) {
-        let promise = context.eventLoop.makePromise(of: (SFTPDirectoryHandle, SFTPDirectoryHandleIterator).self)
-        promise.completeWithTask {
-            let handle = try await self.delegate.openDirectory(atPath: command.handle, context: self.makeContext())
-            let files = try await handle.listFiles(context: self.makeContext())
-            let iterator = SFTPDirectoryHandleIterator(listing: files)
-            return (handle, iterator)
+        let session = makeContext()
+        let channel = context.channel
+        let opened = context.eventLoop.makePromise(of: SFTPDirectoryCursor.self)
+        opened.completeWithTask { [delegate] in
+            let handle = try await delegate.openDirectory(atPath: command.handle, context: session)
+            return SFTPDirectoryCursor(handle: handle, context: session, channel: channel)
         }
-        
-    _ = promise.futureResult.map { (directory, listing) -> SFTPMessage in
-            let handle = self.currentHandleID
-            self.directories[handle] = directory
-            self.directoryListing[handle] = listing
-            self.currentHandleID &+= 1
-            
-            return SFTPMessage.handle(
-                SFTPMessage.Handle(
-                    requestId: command.requestId,
-                    handle: ByteBuffer(integer: handle, endianness: .big)
-                )
-            )
-        }.flatMap { handle in
-            context.writeAndFlush(NIOAny(handle))
-        }.flatMapErrorThrowing { _ in }
+        opened.futureResult.whenComplete { result in
+            switch result {
+            case .success(let cursor):
+                guard channel.isActive else { return cursor.disconnect() }
+                let id = self.currentHandleID
+                self.currentHandleID &+= 1
+                self.directories[id] = cursor
+                channel.writeAndFlush(SFTPMessage.handle(.init(
+                    requestId: command.requestId, handle: ByteBuffer(integer: id)
+                )), promise: nil)
+            case .failure(let error):
+                channel.writeAndFlush(SFTPMessage.serverStatus(command.requestId, .init(delegateError: error)), promise: nil)
+            }
+        }
     }
-    
+
     func readDir(command: SFTPMessage.ReadDir, context: ChannelHandlerContext) {
-        guard
-            let id: UInt32 = command.handle.getInteger(at: 0),
-            var listing = directoryListing[id]
-        else {
-            logger.error("bad SFTP directory handle")
-            return
-        }
-        
-        let result: EventLoopFuture<Void>
-        if listing.listing.isEmpty {
-            self.directoryListing[id] = nil
-            result = context.channel.writeAndFlush(SFTPMessage.status(
-                SFTPMessage.Status(
-                    requestId: command.requestId,
-                    errorCode: .eof,
-                    message: "",
-                    languageTag: "EN"
-                )
-            ))
-        } else {
-            let file = listing.listing.removeFirst()
-            result = context.channel.writeAndFlush(SFTPMessage.name(
-                .init(
-                    requestId: command.requestId,
-                    components: file.path
-                )
-            ))
-        }
-        
-        self.directoryListing[id] = listing
-        _ = result.flatMapError { error -> EventLoopFuture<Void> in
-            self.logger.error("\(error)")
-            return context.channel.writeAndFlush(
-                SFTPMessage.status(
-                    SFTPMessage.Status(
-                        requestId: command.requestId,
-                        errorCode: .failure,
-                        message: "",
-                        languageTag: "EN"
-                    )
-                )
-            )
+        guard command.handle.readableBytes == 4,
+              let id: UInt32 = command.handle.getInteger(at: command.handle.readerIndex),
+              let cursor = directories[id], cursor.read(requestID: command.requestId) else {
+            return context.channel.writeAndFlush(SFTPMessage.serverStatus(command.requestId, .failure), promise: nil)
         }
     }
-    
+
+    func channelInactive(context: ChannelHandlerContext) {
+        for cursor in directories.values { cursor.disconnect() }
+        directories.removeAll()
+        context.fireChannelInactive()
+    }
+
     func fileStat(command: SFTPMessage.FileStat, context: ChannelHandlerContext) {
         _ = self.withFileHandle(command.handle, context: context) { file in
             try await file.readFileAttributes()
@@ -473,28 +420,21 @@ final class SFTPServerInboundHandler: ChannelInboundHandler {
         }.flatMapErrorThrowing { _ in }
     }
 
-    func rename(command: SFTPMessage.Rename, context:ChannelHandlerContext) {
-        let promise = context.eventLoop.makePromise(of: SFTPStatusCode.self)
-        promise.completeWithTask {
-            try await self.delegate.rename(
-                oldPath: command.oldPath,
-                newPath: command.newPath,
-                flags: command.flags,
-                context: self.makeContext()
-            )
+    func rename(command: SFTPMessage.Rename, context: ChannelHandlerContext) {
+        let session = makeContext()
+        respond(command.requestId, on: context.channel) { [delegate, posixRenameDelegate] in
+            let status: SFTPStatusCode
+            if command.usesPosixRename {
+                guard let posix = posixRenameDelegate else {
+                    throw SFTPStatusCode.unsupportedOperation
+                }
+                status = try await posix.posixRename(oldPath: command.oldPath, newPath: command.newPath, context: session)
+            } else {
+                status = try await delegate.rename(oldPath: command.oldPath, newPath: command.newPath,
+                                                   flags: command.flags, context: session)
+            }
+            return .serverStatus(command.requestId, status)
         }
-        _ = promise.futureResult.flatMap { status -> EventLoopFuture<Void> in
-            context.channel.writeAndFlush(
-                SFTPMessage.status(
-                    SFTPMessage.Status(
-                        requestId: command.requestId,
-                        errorCode: status,
-                        message: "",
-                        languageTag: "EN"
-                    )
-                )
-            )
-        }.flatMapErrorThrowing { _ in }
     }
 
     func readlink(command: SFTPMessage.Readlink, context:ChannelHandlerContext) {
@@ -547,9 +487,9 @@ final class SFTPServerInboundHandler: ChannelInboundHandler {
         case .rmdir(let command):
             removeDir(command: command, context: context)
         case .stat(let command):
-            stat(command: command, context: context)
+            attributes(path: command.path, requestID: command.requestId, followLinks: true, context: context)
         case .lstat(let command):
-            lstat(command: command, context: context)
+            attributes(path: command.path, requestID: command.requestId, followLinks: false, context: context)
         case .realpath(let command):
             realPath(command: command, context: context)
         case .readdir(let command):
@@ -597,9 +537,5 @@ final class SFTPServerInboundHandler: ChannelInboundHandler {
         default:
             context.fireUserInboundEventTriggered(event)
         }
-    }
-    
-    deinit {
-        initialized.fail(SFTPError.connectionClosed)
     }
 }

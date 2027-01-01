@@ -9,10 +9,8 @@ extension SSHClient {
 }
 
 extension SFTPClient {
-    static let posixRenameExtension = "posix-rename@openssh.com"
-
     static func supportsPosixRename(_ advertised: [(String, String)]) -> Bool {
-        advertised.contains { $0.0 == posixRenameExtension && $0.1 == "1" }
+        advertised.contains { $0.0 == SFTPMessage.Rename.posixExtension && $0.1 == "1" }
     }
 
     /// Reflects the capabilities negotiated on this SFTP channel.

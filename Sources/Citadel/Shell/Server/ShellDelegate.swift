@@ -2,7 +2,7 @@ import NIO
 import NIOSSH
 import Logging
 
-public enum ShellClientEvent {
+public enum ShellClientEvent: Sendable {
     case stdin(ByteBuffer)
 }
 
@@ -18,7 +18,39 @@ public struct ShellServerEvent: Sendable {
     }
 }
 
+public struct SSHShellContext: Sendable {
+    public struct WindowSize: Sendable, Equatable {
+        public let columns: Int
+        public let rows: Int
+        public let pixelWidth: Int
+        public let pixelHeight: Int
+    }
+
+    public let session: SSHContext
+    /// The negotiated terminal type, dimensions and modes, or nil for a shell without a PTY.
+    /// The shell delegate provides terminal behavior and can apply these settings to its own PTY.
+    public let terminal: SSHChannelRequestEvent.PseudoTerminalRequest?
+    /// Starts with the negotiated size. While the consumer is busy only the latest resize is retained.
+    public let windowSize: AsyncStream<WindowSize>
+    internal let channel: Channel
+    internal let output: ShellOutput
+
+    public var isClosed: Bool { !channel.isActive }
+
+    public func close(mode: CloseMode = .all) async throws {
+        if mode == .all {
+            output.finish(exitStatus: 0)
+            try await channel.closeFuture.get()
+        } else {
+            try await channel.close(mode: mode)
+        }
+    }
+}
+
 public protocol ShellDelegate: Sendable {
+    /// Called on the SSH event loop before acknowledging a PTY. This decision must not block.
+    func acceptsPseudoTerminal(_ request: SSHChannelRequestEvent.PseudoTerminalRequest, context: SSHContext) -> Bool
+
     func startShell(
         inbound: AsyncStream<ShellClientEvent>,
         outbound: ShellOutboundWriter,
@@ -26,115 +58,106 @@ public protocol ShellDelegate: Sendable {
     ) async throws
 }
 
-public struct ShellOutboundWriter: Sendable {
-    let continuation: AsyncThrowingStream<ShellServerEvent, Error>.Continuation
+extension ShellDelegate {
+    public func acceptsPseudoTerminal(
+        _ request: SSHChannelRequestEvent.PseudoTerminalRequest, context: SSHContext
+    ) -> Bool { true }
+}
 
-    public func write(_ string: String) {
-        write(ByteBuffer(string: string))
+public struct ShellOutboundWriter: Sendable {
+    let output: ShellOutput
+
+    public func write(_ string: String) { write(ByteBuffer(string: string)) }
+    public func write(_ data: [UInt8]) { write(ByteBuffer(bytes: data)) }
+
+    /// For short synchronous writes. Exceeding the 256 KiB pending output limit closes this
+    /// shell to avoid corrupting the terminal stream. Use writeAndFlush for sustained output.
+    public func write(_ data: ByteBuffer) { output.write(data) }
+
+    /// Suspends as needed for the peer's SSH window and the underlying transport.
+    public func writeAndFlush(_ data: ByteBuffer) async throws { try await output.writeAndFlush(data) }
+
+    public func writeAndFlush(_ string: String) async throws {
+        try await writeAndFlush(ByteBuffer(string: string))
     }
-    
-    public func write(_ data: [UInt8]) {
-        write(ByteBuffer(bytes: data))
-    }
-    
-    public func write(_ data: ByteBuffer) {
-        continuation.yield(.stdout(data))
+
+    public func writeAndFlush(_ data: [UInt8]) async throws {
+        try await writeAndFlush(ByteBuffer(bytes: data))
     }
 }
 
 final class ShellServerInboundHandler: ChannelInboundHandler {
     typealias InboundIn = ByteBuffer
-    
-    let logger: Logger
-    let delegate: ShellDelegate
-    let username: String?
-    let eventLoop: EventLoop
-    let inbound = AsyncStream<ShellClientEvent>.makeStream()
-    let outbound = AsyncThrowingStream<ShellServerEvent, Error>.makeStream()
-    let windowSize = AsyncStream<SSHShellContext.WindowSize>.makeStream()
-    
-    init(logger: Logger, delegate: ShellDelegate, eventLoop: EventLoop, username: String?) {
-        self.logger = logger
-        self.delegate = delegate
-        self.username = username
-        self.eventLoop = eventLoop
-    }
-    
-    func handlerAdded(context: ChannelHandlerContext) {
-        let channel = context.channel
 
-        let shellContext = SSHShellContext(
-            session: SSHContext(username: self.username),
-            channel: channel,
-            windowSize: windowSize.stream
+    private let input: ShellInput
+    private let output: ShellOutput
+    private let sizes = AsyncStream<SSHShellContext.WindowSize>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    private var task: Task<Void, Never>?
+
+    init(after context: ChannelHandlerContext) throws {
+        input = ShellInput(channel: context.channel)
+        output = ShellOutput(channel: context.channel, logger: .init(label: "nl.orlandos.citadel.shell-server"))
+        try context.pipeline.syncOperations.addHandlers(
+            SSHChannelDataUnwrapper(),
+            SSHOutboundChannelDataWrapper(),
+            self,
+            CloseErrorHandler(logger: .init(label: "nl.orlandos.citadel.shell-server")),
+            position: .after(context.handler)
         )
+        try context.channel.syncOptions?.setOption(ChannelOptions.autoRead, value: false)
+    }
 
-        let done = context.eventLoop.makePromise(of: Void.self)
-        done.completeWithTask {
-            try await withThrowingTaskGroup(of: Void.self) { group in
-                group.addTask {
-                    try await self.delegate.startShell(
-                        inbound: self.inbound.stream,
-                        outbound: ShellOutboundWriter(continuation: self.outbound.continuation),
-                        context: shellContext
-                    )
-                }
-
-                group.addTask {
-                    for try await message in self.outbound.stream {
-                        switch message.event {
-                        case .stdout(let data):
-                            try await channel.writeAndFlush(data)
-                        }
-                    }
-                }
-
-                do {
-                    try await group.next()
-                    try await shellContext.close()
-                } catch {
-                    try await shellContext.close()
-                    throw error
-                }
+    func start(
+        shell: ShellDelegate, session: SSHContext,
+        terminal: SSHChannelRequestEvent.PseudoTerminalRequest?, channel: Channel
+    ) {
+        if let terminal {
+            sizes.continuation.yield(.init(
+                columns: terminal.terminalCharacterWidth, rows: terminal.terminalRowHeight,
+                pixelWidth: terminal.terminalPixelWidth, pixelHeight: terminal.terminalPixelHeight
+            ))
+        }
+        let context = SSHShellContext(
+            session: session, terminal: terminal, windowSize: sizes.stream, channel: channel, output: output
+        )
+        task = Task { [input, output] in
+            do {
+                try await shell.startShell(inbound: input.stream, outbound: .init(output: output), context: context)
+                output.finish(exitStatus: 0)
+            } catch {
+                output.finish(exitStatus: 255)
             }
         }
+    }
 
-        done.futureResult.whenFailure(context.fireErrorCaught)
-    }
-    
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
-        inbound.continuation.yield(.stdin(unwrapInboundIn(data)))
+        input.receive(unwrapInboundIn(data))
     }
-    
+
+    func channelWritabilityChanged(context: ChannelHandlerContext) {
+        if context.channel.isWritable { output.scheduleDrain() }
+        context.fireChannelWritabilityChanged()
+    }
+
     func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
         switch event {
         case let event as SSHChannelRequestEvent.WindowChangeRequest:
-            windowSize.continuation.yield(.init(columns: event.terminalCharacterWidth, rows: event.terminalRowHeight))
+            sizes.continuation.yield(.init(
+                columns: event.terminalCharacterWidth, rows: event.terminalRowHeight,
+                pixelWidth: event.terminalPixelWidth, pixelHeight: event.terminalPixelHeight
+            ))
+        case ChannelEvent.inputClosed:
+            input.finish()
         default:
             context.fireUserInboundEventTriggered(event)
         }
     }
-}
 
-enum ShellServerSubsystem {
-    static func setupChannelHanders(
-        channel: Channel,
-        shell: ShellDelegate,
-        logger: Logger,
-        username: String?
-    ) -> EventLoopFuture<Void> {
-        let shellInboundHandler = ShellServerInboundHandler(
-            logger: logger,
-            delegate: shell,
-            eventLoop: channel.eventLoop,
-            username: username
-        )
-        
-        return channel.pipeline.addHandlers(
-            SSHChannelDataUnwrapper(),
-            SSHOutboundChannelDataWrapper(),
-            shellInboundHandler,
-            CloseErrorHandler(logger: logger)
-        )
+    func handlerRemoved(context: ChannelHandlerContext) {
+        input.finish()
+        sizes.continuation.finish()
+        output.abort()
+        task?.cancel()
+        task = nil
     }
 }
