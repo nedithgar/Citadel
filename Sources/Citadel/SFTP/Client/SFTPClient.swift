@@ -474,7 +474,8 @@ extension SSHClient {
     /// - Parameters:
     ///   - logger: A logger to use for logging SFTP operations. Creates a new logger by default.
     /// - Returns: An initialized SFTP client
-    /// - Throws: `CitadelError.channelFailure` if SSH rejects the request,
+    /// - Throws: `CancellationError` if the caller cancels during startup,
+    ///   `CitadelError.channelFailure` if SSH rejects the request,
     ///   `SFTPError.missingResponse` if startup exceeds 15 seconds, or
     ///   `SFTPError.unsupportedVersion` if the server does not negotiate SFTP v3.
     ///
@@ -526,12 +527,13 @@ extension SSHClient {
         logger: Logger = .init(label: "nl.orlandos.citadel.sftp"),
         timeout: TimeAmount = .seconds(15)
     ) async throws -> SFTPClient {
+        try Task.checkCancellation()
         let session = self.session
         let eventLoop = session.channel.eventLoop
-        return try await eventLoop.flatSubmit { [sshHandler = session.sshHandler] in
+        let version = eventLoop.makePromise(of: SFTPMessage.Version.self)
+        let responses = SFTPResponses()
+        let startup = eventLoop.flatSubmit { [sshHandler = session.sshHandler] in
             let created = eventLoop.makePromise(of: Channel.self)
-            let version = eventLoop.makePromise(of: SFTPMessage.Version.self)
-            let responses = SFTPResponses()
 
             // One deadline covers channel creation, SSH confirmation and SSH_FXP_VERSION.
             let deadline = eventLoop.scheduleTask(in: timeout) {
@@ -563,7 +565,7 @@ extension SSHClient {
 
             created.futureResult.cascadeFailure(to: version)
             created.futureResult.whenSuccess { channel in
-                // A channel can become active after the caller has already timed out.
+                // A channel can become active after cancellation or timeout.
                 version.futureResult.whenFailure { _ in channel.close(promise: nil) }
                 guard version.futureResult.assumeIsolated().result == nil else { return }
 
@@ -572,11 +574,29 @@ extension SSHClient {
                 server.request(on: channel).cascadeFailure(to: version)
             }
 
-            return created.futureResult.and(version.futureResult).map { channel, version in
-                logger.info("SFTP connection opened and ready")
-                return SFTPClient(channel: channel, responses: responses, version: version, logger: logger)
+            return created.futureResult.and(version.futureResult)
+        }
+
+        let (channel, negotiated) = try await withTaskCancellationHandler {
+            do {
+                return try await startup.get()
+            } catch {
+                try Task.checkCancellation()
+                throw error
             }
-        }.get()
+        } onCancel: {
+            // Failing negotiation also closes the child and cancels the deadline.
+            version.fail(CancellationError())
+        }
+
+        let client = SFTPClient(channel: channel, responses: responses, version: negotiated, logger: logger)
+        logger.info("SFTP connection opened and ready")
+        // If VERSION won the race, cancellation still owns the child until handoff.
+        guard !Task.isCancelled else {
+            channel.close(promise: nil)
+            throw CancellationError()
+        }
+        return client
     }
 }
 

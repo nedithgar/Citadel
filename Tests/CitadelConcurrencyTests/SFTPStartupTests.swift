@@ -47,6 +47,44 @@ struct SFTPStartupTests {
         }
     }
 
+    @Test("Cancelling SFTP startup releases only its child, including a late channel open", arguments: [
+        (Reply.delayOpen, [Event]()),
+        (.ignoreRequest, [.subsystem("sftp")]),
+        (.ignoreInit, [.subsystem("sftp"), .initialize]),
+    ])
+    fileprivate func cancelledStartup(reply: Reply, expected: [Event]) async throws {
+        let (stalls, signal) = AsyncStream.makeStream(of: Channel.self)
+        try await withPeer(reply, expecting: expected, onStall: { signal.yield($0) }) { client in
+            let opening = Task {
+                defer { signal.finish() }
+                return try await client.openSFTP()
+            }
+            for await remote in stalls {
+                opening.cancel()
+                if reply == .ignoreInit {
+                    // A late VERSION cannot turn a cancelled open into a live client.
+                    StartupPeer.sendVersion(3, on: remote)
+                }
+                break
+            }
+            await #expect(throws: CancellationError.self) { _ = try await opening.value }
+        }
+    }
+
+    @Test("A cancelled caller opens no channel and a fresh caller can use the same SSH connection")
+    func alreadyCancelled() async throws {
+        try await withPeer(.acceptWithDiagnostics, expecting: [.subsystem("sftp"), .initialize]) { client in
+            let cancelled = Task {
+                withUnsafeCurrentTask { $0?.cancel() }
+                return try await client.openSFTP()
+            }
+            await #expect(throws: CancellationError.self) { _ = try await cancelled.value }
+            let sftp = try await client.openSFTP()
+            #expect(sftp.isActive)
+            try await sftp.close()
+        }
+    }
+
     @Test("A premature SFTP VERSION cannot replace SSH confirmation")
     func prematureVersion() async throws {
         try await withPeer(.prematureVersion, expecting: [.subsystem("sftp")]) { client in
@@ -84,16 +122,21 @@ struct SFTPStartupTests {
     }
 
     private func withPeer(
-        _ reply: Reply, expecting expected: [Event], _ run: @escaping @Sendable (SSHClient) async throws -> Void
+        _ reply: Reply, expecting expected: [Event], onStall: @escaping @Sendable (Channel) -> Void = { _ in },
+        _ run: @escaping @Sendable (SSHClient) async throws -> Void
     ) async throws {
-        let peer = StartupPeer(reply: reply)
+        let peer = StartupPeer(reply: reply, onStall: onStall)
         let remote = NIOLockedValueBox<Channel?>(nil)
         let activation = NIOLockedValueBox<EventLoopPromise<Void>?>(nil)
         try await withClientTestServer(authenticates: true, onSession: { channel in
-            remote.withLockedValue { $0 = channel }
+            remote.withLockedValue {
+                #expect($0 == nil)
+                $0 = channel
+            }
             let gate = channel.eventLoop.makePromise(of: Void.self)
             if reply == .delayOpen {
                 activation.withLockedValue { $0 = gate }
+                onStall(channel)
             } else {
                 gate.succeed(())
             }
@@ -109,7 +152,7 @@ struct SFTPStartupTests {
             let client = try await SSHClient.connect(to: server.settings())
             do {
                 try await run(client)
-                // Release a delayed open only after the client has returned its timeout error.
+                // Release a delayed open only after startup has returned to its caller.
                 activation.withLockedValue { $0 }?.succeed(())
                 let child = try #require(remote.withLockedValue { $0 })
                 try await child.closeFuture.get()
@@ -137,8 +180,12 @@ private final class StartupPeer: ChannelInboundHandler, Sendable {
     typealias InboundIn = SSHChannelData
     let reply: Reply
     let events = NIOLockedValueBox<[Event]>([])
+    let onStall: @Sendable (Channel) -> Void
 
-    init(reply: Reply) { self.reply = reply }
+    init(reply: Reply, onStall: @escaping @Sendable (Channel) -> Void) {
+        self.reply = reply
+        self.onStall = onStall
+    }
 
     func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
         switch event {
@@ -153,9 +200,10 @@ private final class StartupPeer: ChannelInboundHandler, Sendable {
         }
 
         switch reply {
-        case .ignoreRequest, .delayOpen: break
+        case .ignoreRequest: onStall(context.channel)
+        case .delayOpen: break
         case .reject: context.channel.triggerUserOutboundEvent(ChannelFailureEvent(), promise: nil)
-        case .prematureVersion: sendVersion(3, on: context.channel)
+        case .prematureVersion: Self.sendVersion(3, on: context.channel)
         default: context.channel.triggerUserOutboundEvent(ChannelSuccessEvent(), promise: nil)
         }
     }
@@ -169,19 +217,20 @@ private final class StartupPeer: ChannelInboundHandler, Sendable {
         #expect(bytes == ByteBuffer(bytes: [0, 0, 0, 5, 1, 0, 0, 0, 3]))
         events.withLockedValue { $0.append(.initialize) }
         switch reply {
+        case .ignoreInit: onStall(context.channel)
         case .acceptWithDiagnostics:
             let diagnostic = SSHChannelData(type: .stdErr, data: .byteBuffer(ByteBuffer(string: "session opened\n")))
             context.channel.writeAndFlush(diagnostic, promise: nil)
-            sendVersion(3, on: context.channel)
+            Self.sendVersion(3, on: context.channel)
         case .unsupportedVersion:
-            sendVersion(4, on: context.channel)
+            Self.sendVersion(4, on: context.channel)
         case .eof:
             context.channel.close(mode: .output, promise: nil)
         default: break
         }
     }
 
-    private func sendVersion(_ version: UInt8, on channel: Channel) {
+    static func sendVersion(_ version: UInt8, on channel: Channel) {
         let packet = ByteBuffer(bytes: [0, 0, 0, 5, 2, 0, 0, 0, version])
         channel.writeAndFlush(SSHChannelData(type: .channel, data: .byteBuffer(packet)), promise: nil)
     }
